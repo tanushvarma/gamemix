@@ -579,6 +579,35 @@ fn validate(stems: &[Stem], cfg: &ScoreConfig) -> Result<(), ScoreError> {
     if cfg.azimuth_bins_deg.is_empty() || cfg.distance_bins_m.is_empty() {
         return Err(ScoreError::Config("strata bins must not be empty".into()));
     }
+    // Non-finite centres would make `nearest` pick an arbitrary bin and label strata "NaN".
+    if !cfg
+        .azimuth_bins_deg
+        .iter()
+        .all(|a| a.is_finite() && (0.0..=180.0).contains(a))
+    {
+        return Err(ScoreError::Config(
+            "azimuth_bins_deg must be finite and within 0..=180 (azimuth is folded)".into(),
+        ));
+    }
+    if !cfg
+        .distance_bins_m
+        .iter()
+        .all(|d| d.is_finite() && *d > 0.0)
+    {
+        return Err(ScoreError::Config(
+            "distance_bins_m must be finite and > 0".into(),
+        ));
+    }
+    if let Some(k) = cfg
+        .thresholds
+        .known_limit_strata
+        .iter()
+        .find(|k| !(k.azimuth_deg.is_finite() && k.distance_m.is_finite()))
+    {
+        return Err(ScoreError::Config(format!(
+            "known_limit_strata entry {k:?} is not finite"
+        )));
+    }
     if !(cfg.normalization_guard_s.is_finite() && cfg.normalization_guard_s >= 0.0) {
         return Err(ScoreError::Config(
             "normalization_guard_s must be finite and >= 0".into(),
@@ -600,6 +629,7 @@ fn validate(stems: &[Stem], cfg: &ScoreConfig) -> Result<(), ScoreError> {
     if !(cfg.itd.band_lo_hz > 0.0
         && cfg.itd.band_hi_hz > cfg.itd.band_lo_hz
         && cfg.itd.band_hi_hz < SAMPLE_RATE as f64 / 2.0
+        && cfg.itd.max_itd_us.is_finite()
         && cfg.itd.max_itd_us > 0.0
         && (0.0..=1.0).contains(&cfg.itd.taper))
     {
@@ -663,6 +693,7 @@ pub fn score(
         Baseline::Input => &mix_in,
     };
     let normalization_db = if cfg.loudness_normalize {
+        // `as usize` saturates, so a huge (finite) guard masks everything rather than wrapping.
         let guard = (cfg.normalization_guard_s * SAMPLE_RATE as f64).round() as usize;
         let mut mask = vec![false; len];
         for s in stems {
@@ -674,9 +705,9 @@ pub fn score(
                         .contains(&cfg.stratum(ev.azimuth_deg, ev.distance_m))
                 };
                 match s.role {
-                    StemRole::SelfSound => {
-                        mask[w.start.saturating_sub(guard)..(w.end + guard).min(len)].fill(true)
-                    }
+                    StemRole::SelfSound => mask
+                        [w.start.saturating_sub(guard)..w.end.saturating_add(guard).min(len)]
+                        .fill(true),
                     StemRole::Enemy if known_limit() => mask[w].fill(true),
                     _ => {}
                 }

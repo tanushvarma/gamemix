@@ -33,6 +33,24 @@ pub enum StoiError {
     /// Sample rate of zero.
     #[error("sample rate must be positive")]
     InvalidSampleRate,
+    /// Sample rate outside [`MIN_FS`]`..=`[`MAX_FS`], or a resampling ratio to 10 kHz whose
+    /// reduced factors exceed [`MAX_RESAMPLE_FACTOR`] (the filter would be unreasonably long).
+    #[error("unsupported sample rate {fs} Hz for STOI resampling")]
+    UnsupportedSampleRate {
+        /// Requested rate.
+        fs: u32,
+    },
+    /// Empty input.
+    #[error("input is empty")]
+    Empty,
+    /// A NaN or infinite sample in an input.
+    #[error("{signal} signal has a non-finite sample at index {index}")]
+    NonFinite {
+        /// `"clean"` or `"degraded"`.
+        signal: &'static str,
+        /// First offending index.
+        index: usize,
+    },
     /// Fewer than 30 non-silent STFT frames (pystoi returns 1e-5 with a warning here).
     #[error("only {frames} non-silent STFT frames; STOI needs at least 30")]
     TooShort {
@@ -41,7 +59,18 @@ pub enum StoiError {
     },
 }
 
+/// Lowest supported input sample rate, Hz.
+pub const MIN_FS: u32 = 1_000;
+/// Highest supported input sample rate, Hz.
+pub const MAX_FS: u32 = 768_000;
+/// Largest reduced up/down factor [`resample_oct`] accepts. 44.1 kHz needs 441; the Kaiser
+/// filter is about 72 taps per unit of factor, so this caps it near 72k taps.
+pub const MAX_RESAMPLE_FACTOR: usize = 1_000;
+
 /// STOI of `degraded` against `clean`, both mono at `fs` Hz. In `[-1, 1]`, higher is better.
+///
+/// Inputs must be non-empty, equal-length and finite; `fs` must lie in
+/// [`MIN_FS`]`..=`[`MAX_FS`] with a bounded resampling ratio to 10 kHz.
 pub fn stoi(clean: &[f64], degraded: &[f64], fs: u32) -> Result<f64, StoiError> {
     if fs == 0 {
         return Err(StoiError::InvalidSampleRate);
@@ -52,10 +81,20 @@ pub fn stoi(clean: &[f64], degraded: &[f64], fs: u32) -> Result<f64, StoiError> 
             degraded: degraded.len(),
         });
     }
+    if clean.is_empty() {
+        return Err(StoiError::Empty);
+    }
+    // NaN would otherwise vanish inside `f64::min` during clipping and yield a near-perfect
+    // score.
+    for (signal, v) in [("clean", clean), ("degraded", degraded)] {
+        if let Some(index) = v.iter().position(|x| !x.is_finite()) {
+            return Err(StoiError::NonFinite { signal, index });
+        }
+    }
     let (x, y) = if fs != STOI_FS {
         (
-            resample_oct(clean, STOI_FS, fs),
-            resample_oct(degraded, STOI_FS, fs),
+            resample_oct(clean, STOI_FS, fs)?,
+            resample_oct(degraded, STOI_FS, fs)?,
         )
     } else {
         (clean.to_vec(), degraded.to_vec())
@@ -225,14 +264,25 @@ fn bessel_i0(x: f64) -> f64 {
 /// pystoi `resample_oct(x, p, q)`: Octave-style Kaiser-windowed sinc anti-aliasing filter,
 /// applied like `scipy.signal.resample_poly(x, p, q, window=h / sum(h))`.
 ///
-/// # Panics
-/// If `p` or `q` is zero.
-pub fn resample_oct(x: &[f64], p: u32, q: u32) -> Vec<f64> {
-    assert!(p > 0 && q > 0, "resample_oct needs positive rates");
+/// Errors on a zero rate, a rate outside [`MIN_FS`]`..=`[`MAX_FS`], or reduced factors above
+/// [`MAX_RESAMPLE_FACTOR`], which bounds the filter length and the output size (at most
+/// `MAX_FS / MIN_FS` times the input).
+pub fn resample_oct(x: &[f64], p: u32, q: u32) -> Result<Vec<f64>, StoiError> {
+    if p == 0 || q == 0 {
+        return Err(StoiError::InvalidSampleRate);
+    }
+    for fs in [p, q] {
+        if !(MIN_FS..=MAX_FS).contains(&fs) {
+            return Err(StoiError::UnsupportedSampleRate { fs });
+        }
+    }
     let g = gcd(p as u64, q as u64);
     let (up, down) = ((p as u64 / g) as usize, (q as u64 / g) as usize);
+    if up.max(down) > MAX_RESAMPLE_FACTOR {
+        return Err(StoiError::UnsupportedSampleRate { fs: q });
+    }
     if up == 1 && down == 1 {
-        return x.to_vec();
+        return Ok(x.to_vec());
     }
     // _resample_window_oct
     let stopband = 1.0 / (2.0 * up.max(down) as f64);
@@ -264,7 +314,7 @@ pub fn resample_oct(x: &[f64], p: u32, q: u32) -> Vec<f64> {
     let half_len = (len - 1) / 2;
     let n_in = x.len();
     let n_out = (n_in * up).div_ceil(down);
-    (0..n_out)
+    Ok((0..n_out)
         .map(|m| {
             // y[m] = sum_k h[k] xu[m*down + half_len - k], xu = x upsampled by zero insertion.
             let c = m * down + half_len;
@@ -279,12 +329,47 @@ pub fn resample_oct(x: &[f64], p: u32, q: u32) -> Vec<f64> {
             }
             acc
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_empty_and_absurd_rate_inputs_are_errors() {
+        let x: Vec<f64> = (0..48_000).map(|i| (i as f64 * 0.37).sin()).collect();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut y = x.clone();
+            y[1_000] = bad;
+            assert_eq!(
+                stoi(&x, &y, 48_000),
+                Err(StoiError::NonFinite {
+                    signal: "degraded",
+                    index: 1_000
+                })
+            );
+            assert_eq!(
+                stoi(&y, &x, 48_000),
+                Err(StoiError::NonFinite {
+                    signal: "clean",
+                    index: 1_000
+                })
+            );
+        }
+        assert_eq!(stoi(&[], &[], 48_000), Err(StoiError::Empty));
+        // 999_983 Hz is prime: the reduced ratio to 10 kHz would need a ~72M-tap filter.
+        for fs in [999_983, 10, 4_000_000] {
+            assert_eq!(
+                stoi(&x, &x, fs),
+                Err(StoiError::UnsupportedSampleRate { fs })
+            );
+        }
+        // Supported rates still resample.
+        for fs in [48_000, 44_100, 16_000] {
+            assert!(resample_oct(&x, STOI_FS, fs).is_ok(), "{fs}");
+        }
+    }
 
     #[test]
     fn zero_sample_rate_is_an_error() {

@@ -45,16 +45,18 @@ impl Default for ItdConfig {
 
 /// Interaural time difference in microseconds: positive when the right channel lags the left
 /// (source on the left). `None` if the band holds no energy in either channel, if either
-/// channel holds a non-finite sample, or if the correlation peak sits on the edge of the
-/// `+-max_itd_us` search range (the true peak may lie outside it, so any value would be
-/// biased toward the edge).
+/// channel holds a non-finite sample, or if the refined (continuous) correlation peak sits on
+/// the `+-max_itd_us` limit (the true peak may lie outside it, so any value would be biased
+/// toward the limit). The limit applies to the refined peak, not to the integer lag: a
+/// 15.6 us peak inside a 20 us limit is accepted even though its nearest integer lag (1
+/// sample = 20.8 us at 48 kHz) lies outside the limit.
 ///
 /// Method: both channels are Tukey-tapered ([`ItdConfig::taper`]); linear (zero-padded) cross-spectrum `conj(L) R`, PHAT-weighted (unit magnitude)
 /// and restricted to `[band_lo_hz, band_hi_hz]`; integer-lag peak from its inverse FFT within
 /// `+-max_itd_us`; then the continuous band-limited correlation
 /// `c(tau) = sum_k Re(P_k exp(j 2 pi k tau / N))` is maximised by golden-section search on
-/// `[peak - 1, peak + 1]` samples, which is exact for a pure fractional delay rather than a
-/// parabolic approximation.
+/// `[peak - 1, peak + 1]` samples clipped to `+-max_itd_us`, which is exact for a pure
+/// fractional delay rather than a parabolic approximation.
 pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) -> Option<f64> {
     let n = left.len().min(right.len());
     if n < 2 || !all_finite(&left[..n]) || !all_finite(&right[..n]) {
@@ -106,7 +108,14 @@ pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) ->
         spec[nfft - k] = p.conj();
     }
     planner.plan_fft_inverse(nfft).process(&mut spec);
-    let max_lag = ((cfg.max_itd_us * 1e-6 * sr).ceil() as usize).min(n - 1);
+    // Continuous limit in samples. The integer search extends one lag past it so that a peak
+    // just inside the limit whose nearest integer lag lies outside is still found; a best
+    // integer lag on that extended edge means the true peak is beyond the limit.
+    let lim = cfg.max_itd_us * 1e-6 * sr;
+    if !(lim.is_finite() && lim > 0.0) {
+        return None;
+    }
+    let max_lag = (lim.ceil() as usize + 1).min(n - 1);
     let lag_at = |lag: isize| {
         let idx = if lag >= 0 {
             lag as usize
@@ -136,8 +145,10 @@ pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) ->
             })
             .sum()
     };
-    let lim = max_lag as f64;
     let (mut a, mut b) = ((best as f64 - 1.0).max(-lim), (best as f64 + 1.0).min(lim));
+    if a >= b {
+        return None;
+    }
     let g = (5f64.sqrt() - 1.0) / 2.0;
     let mut c = b - g * (b - a);
     let mut d = a + g * (b - a);
@@ -157,8 +168,17 @@ pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) ->
             fd = corr(d);
         }
     }
-    Some(0.5 * (a + b) / sr * 1e6)
+    let tau = 0.5 * (a + b);
+    // A maximum pinned to the limit is a peak outside the search range.
+    if lim - tau.abs() < LIMIT_TOL_SAMPLES {
+        return None;
+    }
+    Some(tau / sr * 1e6)
 }
+
+/// Distance from the `+-max_itd_us` limit (samples) within which a refined peak counts as
+/// pinned to it. Well above the 1e-7 golden-section tolerance, far below any real offset.
+const LIMIT_TOL_SAMPLES: f64 = 1e-5;
 
 /// Relative magnitude below which PHAT bins are dropped (see [`itd_us`]).
 const PHAT_FLOOR: f64 = 1e-6;

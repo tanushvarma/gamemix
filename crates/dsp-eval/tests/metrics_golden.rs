@@ -138,6 +138,31 @@ fn recovers_10_us_interaural_delay() {
 }
 
 #[test]
+fn itd_limit_applies_to_the_refined_peak() {
+    let x = lcg(4_800, 7);
+    let cfg = ItdConfig::default();
+    // 15.6 us (0.75 samples) inside a 20 us limit (0.96 samples): accepted, although the
+    // nearest integer lag (1 sample = 20.8 us) is outside the limit.
+    let r = fractional_delay(&x, 15.6e-6 * SR);
+    let within = ItdConfig {
+        max_itd_us: 20.0,
+        ..cfg
+    };
+    for (l, rr, sign) in [(&x, &r, 1.0), (&r, &x, -1.0)] {
+        let itd = itd_us(l, rr, 48_000, &within).expect("15.6 us inside a 20 us limit");
+        assert!((itd - sign * 15.6).abs() <= 0.5, "{itd}");
+    }
+    // 10 us against a 4 us limit: refinement must not escape the limit.
+    let r = fractional_delay(&x, 10e-6 * SR);
+    let tight = ItdConfig {
+        max_itd_us: 4.0,
+        ..cfg
+    };
+    assert_eq!(itd_us(&x, &r, 48_000, &tight), None);
+    assert_eq!(itd_us(&r, &x, 48_000, &tight), None);
+}
+
+#[test]
 fn recovers_3_db_ild() {
     let x = lcg(4_800, 5);
     let r = fractional_delay(&x, 0.3);

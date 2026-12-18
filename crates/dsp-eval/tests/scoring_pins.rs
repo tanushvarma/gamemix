@@ -8,7 +8,7 @@ use common::*;
 use dsp_core::{AudioStage, Biquad, Chain, FixedFilter, Gain};
 use dsp_eval::attribution::{run_attributed, ChainFactory, ChainVariant, Stereo};
 use dsp_eval::score::{
-    score, Baseline, EventLabel, Regime, Report, ScoreConfig, Status, Stem, StemRole,
+    score, Baseline, EventLabel, Regime, Report, ScoreConfig, ScoreError, Status, Stem, StemRole,
 };
 
 const DUCK_DB: f32 = -12.0;
@@ -625,4 +625,52 @@ fn stand_in_ducker_self_gain_is_exactly_the_duck_depth() {
         let g = e.self_gain_db.unwrap();
         assert!((g - DUCK_DB as f64).abs() < 1e-4, "{} {g}", e.stem);
     }
+}
+
+#[test]
+fn non_finite_strata_config_is_rejected() {
+    let sc = scenario();
+    let id = |_: ChainVariant| Chain::new(vec![Box::new(TimedGain::new(vec![], 1.0))]);
+    let mut bad_known = ScoreConfig::default();
+    bad_known.thresholds.known_limit_strata[0].azimuth_deg = f64::NAN;
+    for (name, cfg) in [
+        (
+            "azimuth NaN",
+            ScoreConfig {
+                azimuth_bins_deg: vec![0.0, f64::NAN, 90.0],
+                ..ScoreConfig::default()
+            },
+        ),
+        (
+            "azimuth out of range",
+            ScoreConfig {
+                azimuth_bins_deg: vec![0.0, 270.0],
+                ..ScoreConfig::default()
+            },
+        ),
+        (
+            "distance inf",
+            ScoreConfig {
+                distance_bins_m: vec![5.0, f64::INFINITY],
+                ..ScoreConfig::default()
+            },
+        ),
+        ("known-limit NaN", bad_known),
+    ] {
+        assert!(
+            matches!(score(&sc.stems, &id, &cfg), Err(ScoreError::Config(_))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn huge_normalization_guard_masks_everything_without_overflow() {
+    let sc = scenario();
+    let cfg = ScoreConfig {
+        normalization_guard_s: 1e300,
+        ..normalized_input()
+    };
+    let r = score(&sc.stems, &ducker(0), &cfg).unwrap();
+    assert_eq!(r.attribution.normalization_db, None);
 }
