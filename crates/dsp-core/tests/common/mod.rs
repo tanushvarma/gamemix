@@ -95,6 +95,11 @@ impl AudioStage for Delay {
         self.n
     }
 
+    #[cfg(feature = "gain-trace")]
+    fn linear_model(&self) -> dsp_core::LinearModel<'_> {
+        dsp_core::LinearModel::Delay
+    }
+
     fn reset(&mut self) {
         self.buf_l.fill(0.0);
         self.buf_r.fill(0.0);

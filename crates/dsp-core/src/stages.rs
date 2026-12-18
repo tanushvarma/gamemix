@@ -23,6 +23,11 @@ impl AudioStage for Identity {
     fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
 
     fn reset(&mut self) {}
+
+    #[cfg(feature = "gain-trace")]
+    fn linear_model(&self) -> crate::LinearModel<'_> {
+        crate::LinearModel::Delay
+    }
 }
 
 /// Default ramp for [`Gain`] changes, in milliseconds.
@@ -64,12 +69,6 @@ impl Gain {
         self.gain_db = gain_db;
         self.smoother.set_target(db_to_linear(gain_db));
     }
-
-    /// Record every applied per-sample gain, up to `capacity` samples. Call before `process`.
-    #[cfg(feature = "gain-trace")]
-    pub fn enable_gain_trace(&mut self, capacity: usize) {
-        self.trace = Some(crate::GainTrace::with_capacity(capacity));
-    }
 }
 
 impl AudioStage for Gain {
@@ -104,5 +103,11 @@ impl AudioStage for Gain {
         if let Some(trace) = self.trace.as_mut() {
             trace.clear();
         }
+    }
+
+    /// Record every applied per-sample gain, up to `capacity` samples. Call before `process`.
+    #[cfg(feature = "gain-trace")]
+    fn enable_gain_trace(&mut self, capacity: usize) {
+        self.trace = Some(crate::GainTrace::with_capacity(capacity));
     }
 }

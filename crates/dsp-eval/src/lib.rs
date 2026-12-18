@@ -6,6 +6,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod attribution;
+pub mod manifest;
+pub mod score;
+pub mod spatial;
+pub mod stoi;
+
 use std::path::Path;
 
 use dsp_core::{lookahead_budget_samples, AudioStage, Chain, Gain, Identity};

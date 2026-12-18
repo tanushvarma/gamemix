@@ -401,10 +401,9 @@ fn latency_is_cached_and_fade_length_validated() {
 #[cfg(feature = "gain-trace")]
 #[test]
 fn gain_trace_records_applied_gain() {
-    let mut gain = Gain::new(-6.0);
-    gain.enable_gain_trace(1_000);
-    let mut chain = Chain::new(vec![Box::new(Identity), Box::new(gain)]);
+    let mut chain = Chain::new(vec![Box::new(Identity), Box::new(Gain::new(-6.0))]);
     chain.prepare(SR, MAX_BLOCK);
+    chain.enable_gain_trace(1_000);
     let x = noise(11, 1_200, 0.5);
     run_blocks(&mut chain, &x, &x, || 100, &[], |_, _| {});
     let trace = chain.stage(1).unwrap().gain_trace().expect("trace enabled");
