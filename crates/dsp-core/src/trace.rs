@@ -1,7 +1,8 @@
 /// Fixed-capacity, allocation-free recorder of per-sample linear gain (plan R3).
 ///
-/// TODO(T3a): shadow-gain attribution needs the chain-level product of all stage traces
-/// (aligned for per-stage latency); today each stage exposes only its own trace.
+/// Stages record their own gain in their output time; [`crate::Chain::mix_gain_trace`]
+/// combines them (latency-aligned, including the bypass crossfade) into the gain applied to
+/// the mix.
 ///
 /// Capacity is reserved up front (outside `process`). Samples beyond capacity are dropped and
 /// counted, never reallocated.

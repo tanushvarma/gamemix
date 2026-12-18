@@ -69,10 +69,7 @@ fn allocator_guard_detects_allocation() {
 #[test]
 fn chain_process_never_allocates() {
     const MAX: usize = 480;
-    #[cfg_attr(not(feature = "gain-trace"), allow(unused_mut))]
-    let mut gain = Gain::new(-6.0);
-    #[cfg(feature = "gain-trace")]
-    gain.enable_gain_trace(1_000);
+    let gain = Gain::new(-6.0);
     let mut chain = Chain::new(vec![
         Box::new(Identity),
         Box::new(Delay::new(23)),
@@ -80,6 +77,8 @@ fn chain_process_never_allocates() {
         Box::new(gain),
     ]);
     chain.prepare(SR, MAX);
+    #[cfg(feature = "gain-trace")]
+    chain.enable_gain_trace(1_000);
 
     let mut left = noise(1, 20_000, 0.5);
     let mut right = noise(2, 20_000, 0.5);

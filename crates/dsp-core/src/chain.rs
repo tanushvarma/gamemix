@@ -41,6 +41,15 @@ pub struct Chain {
     dry_gain: Vec<f32>,
     fade_pos: usize,
     bypassed: bool,
+    // Per-sample wet weight of the bypass crossfade (1 = fully processed), plan R3.
+    #[cfg(feature = "gain-trace")]
+    fade_trace: Option<crate::GainTrace>,
+    // Audio processed since the last `prepare`/`reset` (stage and dry delay lines may hold it).
+    #[cfg(feature = "gain-trace")]
+    has_history: bool,
+    // The current trace window was opened (enable/clear) with `has_history` set.
+    #[cfg(feature = "gain-trace")]
+    window_has_history: bool,
 }
 
 impl std::fmt::Debug for Chain {
@@ -72,6 +81,12 @@ impl Chain {
             dry_gain: Vec::new(),
             fade_pos: 0,
             bypassed: false,
+            #[cfg(feature = "gain-trace")]
+            fade_trace: None,
+            #[cfg(feature = "gain-trace")]
+            has_history: false,
+            #[cfg(feature = "gain-trace")]
+            window_has_history: false,
         }
     }
 
@@ -173,7 +188,23 @@ impl Chain {
             let gd = self.dry_gain[self.fade_pos];
             left[i] = left[i] * gw + dry_l[i] * gd;
             right[i] = right[i] * gw + dry_r[i] * gd;
+            #[cfg(feature = "gain-trace")]
+            if let Some(trace) = self.fade_trace.as_mut() {
+                trace.record(gw);
+            }
             i += 1;
+        }
+        #[cfg(feature = "gain-trace")]
+        if let Some(trace) = self.fade_trace.as_mut() {
+            // Settled samples: fully dry if bypassed, fully processed otherwise.
+            let settled = if self.fade_pos == target && self.bypassed {
+                0.0
+            } else {
+                1.0
+            };
+            for _ in i..n {
+                trace.record(settled);
+            }
         }
         if self.fade_pos == target && self.bypassed {
             left[i..].copy_from_slice(&dry_l[i..]);
@@ -216,6 +247,10 @@ impl AudioStage for Chain {
         self.dry_gain[fade_len] = 1.0;
 
         self.fade_pos = if self.bypassed { fade_len } else { 0 };
+        #[cfg(feature = "gain-trace")]
+        {
+            self.has_history = false;
+        }
     }
 
     /// Process `left`/`right` in place. Blocks longer than `max_block` are split internally.
@@ -229,6 +264,10 @@ impl AudioStage for Chain {
         right[n..].fill(0.0);
         if self.max_block == 0 {
             return;
+        }
+        #[cfg(feature = "gain-trace")]
+        {
+            self.has_history |= n > 0;
         }
         for (l, r) in left[..n]
             .chunks_mut(self.max_block)
@@ -253,6 +292,10 @@ impl AudioStage for Chain {
         if !self.wet_gain.is_empty() {
             self.fade_pos = if self.bypassed { self.fade_len() } else { 0 };
         }
+        #[cfg(feature = "gain-trace")]
+        {
+            self.has_history = false;
+        }
     }
 
     #[cfg(feature = "gain-trace")]
@@ -260,5 +303,136 @@ impl AudioStage for Chain {
         for stage in &mut self.stages {
             stage.clear_gain_trace();
         }
+        if let Some(trace) = self.fade_trace.as_mut() {
+            trace.clear();
+        }
+        self.window_has_history = self.has_history;
+    }
+
+    /// Enable gain tracing on every stage and on the bypass crossfade, each able to hold
+    /// `capacity` samples (the number of samples that will be processed). Allocates; call
+    /// before processing, outside the realtime thread.
+    #[cfg(feature = "gain-trace")]
+    fn enable_gain_trace(&mut self, capacity: usize) {
+        for stage in &mut self.stages {
+            stage.enable_gain_trace(capacity);
+        }
+        self.fade_trace = Some(crate::GainTrace::with_capacity(capacity));
+        self.window_has_history = self.has_history;
+    }
+}
+
+#[cfg(feature = "gain-trace")]
+impl Chain {
+    /// Per-sample wet weight `w[n]` of the bypass crossfade since the last trace clear, in
+    /// chain output time: output = `w * processed + (1 - w) * latency-aligned dry`.
+    pub fn bypass_trace(&self) -> Option<&crate::GainTrace> {
+        self.fade_trace.as_ref()
+    }
+
+    /// Linear model and latency of every stage, in processing order.
+    pub fn stage_models(&self) -> impl Iterator<Item = crate::StageModel<'_>> + '_ {
+        self.stages.iter().map(|s| crate::StageModel {
+            model: s.linear_model(),
+            latency_samples: s.latency_samples(),
+        })
+    }
+
+    /// Check that every trace needed for attribution is present, complete and consistent and
+    /// that no stage is [`Opaque`](crate::LinearModel::Opaque). Fixed filters are accepted.
+    ///
+    /// A trace window opened (enable or clear) after audio was processed, without a
+    /// `reset`/`prepare` in between, is refused with
+    /// [`TraceError::HistoryBeforeWindow`](crate::TraceError::HistoryBeforeWindow) when that
+    /// earlier audio can still reach the window's output: any latency (delay lines hold it,
+    /// and the gain it was scaled by was never recorded) or any filter stage (its state
+    /// holds it). Zero-latency gain-only chains are memoryless and accepted. Allocation-free.
+    pub fn validate_traces(&self) -> Result<(), crate::TraceError> {
+        use crate::{LinearModel, TraceError};
+        let fade = self.fade_trace.as_ref().ok_or(TraceError::NotEnabled)?;
+        if self.window_has_history
+            && (self.latency > 0
+                || self
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s.linear_model(), LinearModel::Filter(_))))
+        {
+            return Err(TraceError::HistoryBeforeWindow {
+                latency_samples: self.latency,
+            });
+        }
+        if fade.dropped() > 0 {
+            return Err(TraceError::Truncated {
+                index: None,
+                dropped: fade.dropped(),
+            });
+        }
+        let len = fade.samples().len();
+        for (index, stage) in self.stages.iter().enumerate() {
+            match stage.linear_model() {
+                LinearModel::Delay | LinearModel::Filter(_) => {}
+                LinearModel::Opaque => return Err(TraceError::Opaque { index }),
+                LinearModel::Gain(trace) => {
+                    if trace.dropped() > 0 {
+                        return Err(TraceError::Truncated {
+                            index: Some(index),
+                            dropped: trace.dropped(),
+                        });
+                    }
+                    if trace.samples().len() != len {
+                        return Err(TraceError::LengthMismatch {
+                            index,
+                            len: trace.samples().len(),
+                            expected: len,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gain applied to the mix (plan R3): for every output sample `n` since the last trace
+    /// clear, `w[n] * prod_i g_i[n - D_i] + (1 - w[n])`, where `g_i` is stage `i`'s recorded
+    /// gain, `D_i` the latency of the stages after it and `w` the bypass crossfade wet weight.
+    ///
+    /// Output `n` is this gain times the input at `n - latency_samples()`. That is the exact
+    /// chain operator when every stage is a [`Delay`](crate::LinearModel::Delay) or
+    /// [`Gain`](crate::LinearModel::Gain). A [`Filter`](crate::LinearModel::Filter) stage does
+    /// not commute with a time-varying gain, so this returns
+    /// [`TraceError::Filter`](crate::TraceError::Filter) rather than a misleading product;
+    /// attribution through filters replays [`stage_models`](Chain::stage_models) in order.
+    /// Allocates; not for the realtime thread.
+    pub fn mix_gain_trace(&self) -> Result<Vec<f64>, crate::TraceError> {
+        use crate::{LinearModel, TraceError};
+        self.validate_traces()?;
+        let fade = self.fade_trace.as_ref().ok_or(TraceError::NotEnabled)?;
+        let len = fade.samples().len();
+        let mut wet = vec![1.0f64; len];
+        let mut downstream: usize = self.stages.iter().map(|s| s.latency_samples()).sum();
+        for (index, stage) in self.stages.iter().enumerate() {
+            downstream -= stage.latency_samples();
+            match stage.linear_model() {
+                LinearModel::Delay => {}
+                LinearModel::Filter(_) => return Err(TraceError::Filter { index }),
+                LinearModel::Opaque => return Err(TraceError::Opaque { index }),
+                LinearModel::Gain(trace) => {
+                    // Output n saw this stage at its output time n - downstream; earlier
+                    // outputs are downstream delay-line zeros (validate_traces guarantees
+                    // the window started from clean state), so their gain is irrelevant.
+                    for (w, &gi) in wet.iter_mut().skip(downstream).zip(trace.samples()) {
+                        *w *= gi as f64;
+                    }
+                }
+            }
+        }
+        Ok(wet
+            .iter()
+            .zip(fade.samples())
+            .map(|(&g, &w)| {
+                let w = w as f64;
+                w * g + (1.0 - w)
+            })
+            .collect())
     }
 }

@@ -10,6 +10,8 @@
 
 mod chain;
 mod denormal;
+#[cfg(feature = "gain-trace")]
+mod linear;
 mod smoother;
 mod stage;
 mod stages;
@@ -21,8 +23,12 @@ pub use chain::{
     MAX_BYPASS_FADE_MS, MIN_BYPASS_FADE_MS,
 };
 pub use denormal::{flush_denormal, flush_denormals};
+#[cfg(feature = "gain-trace")]
+pub use linear::{Biquad, FixedFilter, LinearModel, StageModel, TraceError};
 pub use smoother::LinearSmoother;
 pub use stage::AudioStage;
-pub use stages::{db_to_linear, linear_to_db, Gain, Identity, GAIN_RAMP_MS};
+pub use stages::{
+    db_to_linear, linear_to_db, Gain, Identity, GAIN_DB_MAX, GAIN_DB_MIN, GAIN_RAMP_MS,
+};
 #[cfg(feature = "gain-trace")]
 pub use trace::GainTrace;

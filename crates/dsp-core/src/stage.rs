@@ -40,4 +40,24 @@ pub trait AudioStage: Send {
     /// Discard recorded gain samples, keeping the allocation.
     #[cfg(feature = "gain-trace")]
     fn clear_gain_trace(&mut self) {}
+
+    /// Start recording applied gains (up to `capacity` samples) if this stage applies a
+    /// time-varying gain. Call outside `process` (allocates). Default: no-op.
+    #[cfg(feature = "gain-trace")]
+    fn enable_gain_trace(&mut self, _capacity: usize) {}
+
+    /// The exact linear operator this stage applies, for shadow-gain attribution (plan R3).
+    ///
+    /// The default reports [`LinearModel::Gain`](crate::LinearModel::Gain) when
+    /// [`gain_trace`](AudioStage::gain_trace) is available and
+    /// [`LinearModel::Opaque`](crate::LinearModel::Opaque) otherwise. Pure delays override
+    /// this with `Delay`; fixed linear filters (HPF, EQ) override it with `Filter`. A stage
+    /// must never claim a model its `process` does not implement exactly.
+    #[cfg(feature = "gain-trace")]
+    fn linear_model(&self) -> crate::LinearModel<'_> {
+        match self.gain_trace() {
+            Some(trace) => crate::LinearModel::Gain(trace),
+            None => crate::LinearModel::Opaque,
+        }
+    }
 }

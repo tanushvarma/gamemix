@@ -23,7 +23,18 @@ impl AudioStage for Identity {
     fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
 
     fn reset(&mut self) {}
+
+    #[cfg(feature = "gain-trace")]
+    fn linear_model(&self) -> crate::LinearModel<'_> {
+        crate::LinearModel::Delay
+    }
 }
+
+/// Lowest gain a [`Gain`] stage accepts, dB. Lower requests are clamped here.
+pub const GAIN_DB_MIN: f32 = -120.0;
+/// Highest gain a [`Gain`] stage accepts, dB. Higher requests are clamped here, so the
+/// linear factor (and any gain trace) stays finite: `db_to_linear(1000.0)` is `inf`.
+pub const GAIN_DB_MAX: f32 = 24.0;
 
 /// Default ramp for [`Gain`] changes, in milliseconds.
 pub const GAIN_RAMP_MS: f32 = 5.0;
@@ -39,9 +50,14 @@ pub struct Gain {
 }
 
 impl Gain {
-    /// Create a gain stage at `gain_db` decibels. A non-finite value is treated as 0 dB.
+    /// Create a gain stage at `gain_db` decibels, clamped to
+    /// [`GAIN_DB_MIN`]`..=`[`GAIN_DB_MAX`]. A non-finite value is treated as 0 dB.
     pub fn new(gain_db: f32) -> Self {
-        let gain_db = if gain_db.is_finite() { gain_db } else { 0.0 };
+        let gain_db = if gain_db.is_finite() {
+            gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX)
+        } else {
+            0.0
+        };
         Self {
             gain_db,
             smoother: LinearSmoother::new(db_to_linear(gain_db)),
@@ -56,19 +72,14 @@ impl Gain {
     }
 
     /// Change the gain; the change is ramped per sample over [`GAIN_RAMP_MS`]. Realtime-safe.
-    /// Non-finite values are ignored.
+    /// Clamped to [`GAIN_DB_MIN`]`..=`[`GAIN_DB_MAX`]; non-finite values are ignored.
     pub fn set_gain_db(&mut self, gain_db: f32) {
         if !gain_db.is_finite() {
             return;
         }
+        let gain_db = gain_db.clamp(GAIN_DB_MIN, GAIN_DB_MAX);
         self.gain_db = gain_db;
         self.smoother.set_target(db_to_linear(gain_db));
-    }
-
-    /// Record every applied per-sample gain, up to `capacity` samples. Call before `process`.
-    #[cfg(feature = "gain-trace")]
-    pub fn enable_gain_trace(&mut self, capacity: usize) {
-        self.trace = Some(crate::GainTrace::with_capacity(capacity));
     }
 }
 
@@ -104,5 +115,11 @@ impl AudioStage for Gain {
         if let Some(trace) = self.trace.as_mut() {
             trace.clear();
         }
+    }
+
+    /// Record every applied per-sample gain, up to `capacity` samples. Call before `process`.
+    #[cfg(feature = "gain-trace")]
+    fn enable_gain_trace(&mut self, capacity: usize) {
+        self.trace = Some(crate::GainTrace::with_capacity(capacity));
     }
 }

@@ -6,6 +6,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod attribution;
+pub mod manifest;
+pub mod score;
+pub mod spatial;
+pub mod stoi;
+
 use std::path::Path;
 
 use dsp_core::{lookahead_budget_samples, AudioStage, Chain, Gain, Identity};
@@ -16,8 +22,10 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 /// Block size used for offline processing.
 pub const BLOCK: usize = 512;
-/// Accepted range for `gain:<dB>` stages.
-pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -120.0..=24.0;
+/// Accepted range for `gain:<dB>` stages (the range `dsp_core::Gain` clamps to; the CLI
+/// rejects rather than silently clamps).
+pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> =
+    dsp_core::GAIN_DB_MIN..=dsp_core::GAIN_DB_MAX;
 
 /// Errors from `dsp-eval`.
 #[derive(Debug, thiserror::Error)]
@@ -151,7 +159,17 @@ pub fn latency_warning(latency_samples: usize, sample_rate: u32) -> Option<Strin
 
 /// Read a 48 kHz stereo WAV as planar `f32` in `[-1, 1)`.
 pub fn read_stereo_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
-    let mut reader = hound::WavReader::open(path)?;
+    decode_stereo_wav(hound::WavReader::open(path)?)
+}
+
+/// Decode an in-memory 48 kHz stereo WAV (the exact bytes a caller has already hashed).
+pub fn decode_stereo_wav_bytes(bytes: &[u8]) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
+    decode_stereo_wav(hound::WavReader::new(std::io::Cursor::new(bytes))?)
+}
+
+fn decode_stereo_wav<R: std::io::Read>(
+    mut reader: hound::WavReader<R>,
+) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
     let spec = reader.spec();
     if spec.sample_rate != SAMPLE_RATE || spec.channels != CHANNELS {
         return Err(EvalError::UnsupportedFormat {

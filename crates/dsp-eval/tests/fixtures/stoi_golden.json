@@ -1,0 +1,104 @@
+{
+  "generator": "scripts/gen_stoi_fixtures.py",
+  "pystoi": "0.4.1",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "cases": [
+    {
+      "name": "identity_48k",
+      "fs": 48000,
+      "n": 96000,
+      "clean_seed": 12345,
+      "kind": "identity",
+      "param": 0.0,
+      "noise_seed": 777,
+      "clean_energy": 884.052751309362,
+      "degraded_energy": 884.052751309362,
+      "stoi": 1.0
+    },
+    {
+      "name": "scale_48k",
+      "fs": 48000,
+      "n": 96000,
+      "clean_seed": 12345,
+      "kind": "scale",
+      "param": 0.5,
+      "noise_seed": 777,
+      "clean_energy": 884.052751309362,
+      "degraded_energy": 221.0131878273405,
+      "stoi": 1.0
+    },
+    {
+      "name": "noise_snr5_48k",
+      "fs": 48000,
+      "n": 96000,
+      "clean_seed": 12345,
+      "kind": "noise",
+      "param": 5.0,
+      "noise_seed": 777,
+      "clean_energy": 884.052751309362,
+      "degraded_energy": 1163.538235657853,
+      "stoi": 0.9266913482903801
+    },
+    {
+      "name": "noise_snr-5_48k",
+      "fs": 48000,
+      "n": 96000,
+      "clean_seed": 12345,
+      "kind": "noise",
+      "param": -5.0,
+      "noise_seed": 777,
+      "clean_energy": 884.052751309362,
+      "degraded_energy": 3679.43096937256,
+      "stoi": 0.8368886061271554
+    },
+    {
+      "name": "duck_-12dB_48k",
+      "fs": 48000,
+      "n": 96000,
+      "clean_seed": 12345,
+      "kind": "duck",
+      "param": 0.25,
+      "noise_seed": 777,
+      "clean_energy": 884.052751309362,
+      "degraded_energy": 398.96269371500296,
+      "stoi": 0.7637260506662555
+    },
+    {
+      "name": "onepole_48k",
+      "fs": 48000,
+      "n": 96000,
+      "clean_seed": 12345,
+      "kind": "onepole",
+      "param": 0.9,
+      "noise_seed": 777,
+      "clean_energy": 884.052751309362,
+      "degraded_energy": 785.5419373605656,
+      "stoi": 0.9998270399893749
+    },
+    {
+      "name": "noise_snr0_16k",
+      "fs": 16000,
+      "n": 32000,
+      "clean_seed": 12345,
+      "kind": "noise",
+      "param": 0.0,
+      "noise_seed": 777,
+      "clean_energy": 295.5901083270435,
+      "degraded_energy": 596.3571770552387,
+      "stoi": 0.8650366623823474
+    },
+    {
+      "name": "noise_snr0_10k",
+      "fs": 10000,
+      "n": 20000,
+      "clean_seed": 12345,
+      "kind": "noise",
+      "param": 0.0,
+      "noise_seed": 777,
+      "clean_energy": 184.582649170556,
+      "degraded_energy": 368.64634634809374,
+      "stoi": 0.8300762303754814
+    }
+  ]
+}
