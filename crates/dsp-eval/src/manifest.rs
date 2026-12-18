@@ -483,8 +483,9 @@ pub enum ScoreRunError {
     RunAndLogFailed {
         /// Why the run failed.
         run: Box<ScoreRunError>,
-        /// Why the result line could not be written.
-        log: ManifestError,
+        /// Why the result line could not be written (boxed: the variant otherwise
+        /// exceeds clippy's `result_large_err` limit where `io::Error`/`PathBuf` are large).
+        log: Box<ManifestError>,
     },
 }
 
@@ -500,7 +501,7 @@ pub fn finish_run<T>(
         (Err(run), Ok(())) => Err(run),
         (Err(run), Err(log)) => Err(ScoreRunError::RunAndLogFailed {
             run: Box::new(run),
-            log,
+            log: Box::new(log),
         }),
     }
 }
