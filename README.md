@@ -10,7 +10,7 @@ Rust Cargo workspace:
 | --- | --- |
 | `crates/dsp-core` | Pure-Rust, realtime-safe DSP: `AudioStage` trait, `Chain` with latency-compensated bypass crossfade, parameter smoothing, reference stages. No OS deps, no `unsafe`. |
 | `crates/dsp-eval` | Offline CLI: `dsp-eval process --in a.wav --out b.wav --chain gain:-6` (48 kHz stereo only). Metrics land here later. |
-| `crates/audio-win` | OS audio I/O traits (`CaptureSource`, `RenderSink`, `Clock`); WASAPI backend on Windows (not yet implemented). |
+| `crates/audio-win` | OS audio I/O traits (`CaptureSource`, `RenderSink`, `Clock`); WASAPI device layer on Windows (enumeration, format checks, periods, MMCSS) and the `audio-win --selftest` CLI ([docs/selftest.md](docs/selftest.md)). Streaming is not yet implemented. |
 | `crates/app-ui` | Tray app (stub). |
 
 ```sh
