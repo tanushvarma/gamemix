@@ -107,6 +107,13 @@ pub enum TraceError {
         /// Stage index in the chain.
         index: usize,
     },
+    /// Stage `index` is a fixed filter, which does not commute with a time-varying gain and
+    /// so cannot be folded into a per-sample mix gain
+    /// ([`crate::Chain::mix_gain_trace`]); replay [`crate::Chain::stage_models`] instead.
+    Filter {
+        /// Stage index in the chain.
+        index: usize,
+    },
     /// A trace overflowed its capacity; `dropped` samples are missing.
     Truncated {
         /// Stage index, or `None` for the bypass crossfade trace.
@@ -132,6 +139,10 @@ impl std::fmt::Display for TraceError {
             TraceError::Opaque { index } => write!(
                 f,
                 "stage {index} is not a delay, identical-L/R traced gain or fixed linear filter"
+            ),
+            TraceError::Filter { index } => write!(
+                f,
+                "stage {index} is a fixed filter; a per-sample mix gain cannot represent it"
             ),
             TraceError::Truncated { index, dropped } => match index {
                 Some(i) => write!(f, "stage {i} gain trace dropped {dropped} samples"),

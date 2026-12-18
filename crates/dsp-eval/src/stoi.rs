@@ -30,6 +30,9 @@ pub enum StoiError {
         /// Degraded length.
         degraded: usize,
     },
+    /// Sample rate of zero.
+    #[error("sample rate must be positive")]
+    InvalidSampleRate,
     /// Fewer than 30 non-silent STFT frames (pystoi returns 1e-5 with a warning here).
     #[error("only {frames} non-silent STFT frames; STOI needs at least 30")]
     TooShort {
@@ -40,6 +43,9 @@ pub enum StoiError {
 
 /// STOI of `degraded` against `clean`, both mono at `fs` Hz. In `[-1, 1]`, higher is better.
 pub fn stoi(clean: &[f64], degraded: &[f64], fs: u32) -> Result<f64, StoiError> {
+    if fs == 0 {
+        return Err(StoiError::InvalidSampleRate);
+    }
     if clean.len() != degraded.len() {
         return Err(StoiError::LengthMismatch {
             clean: clean.len(),
@@ -218,7 +224,11 @@ fn bessel_i0(x: f64) -> f64 {
 
 /// pystoi `resample_oct(x, p, q)`: Octave-style Kaiser-windowed sinc anti-aliasing filter,
 /// applied like `scipy.signal.resample_poly(x, p, q, window=h / sum(h))`.
+///
+/// # Panics
+/// If `p` or `q` is zero.
 pub fn resample_oct(x: &[f64], p: u32, q: u32) -> Vec<f64> {
+    assert!(p > 0 && q > 0, "resample_oct needs positive rates");
     let g = gcd(p as u64, q as u64);
     let (up, down) = ((p as u64 / g) as usize, (q as u64 / g) as usize);
     if up == 1 && down == 1 {
@@ -275,6 +285,12 @@ pub fn resample_oct(x: &[f64], p: u32, q: u32) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_sample_rate_is_an_error() {
+        let x = vec![0.1; 48_000];
+        assert_eq!(stoi(&x, &x, 0), Err(StoiError::InvalidSampleRate));
+    }
 
     #[test]
     fn third_octave_bins_match_pystoi() {

@@ -31,7 +31,8 @@ Each stage describes itself through `AudioStage::linear_model() -> LinearModel`:
 | `Opaque` | Anything else (nonlinear, L/R-different, tracing off) |
 
 A filter doesn't commute with a time-varying gain, so `Filter` stages aren't folded into
-`G[n]`. Exact attribution replays `Chain::stage_models()` in processing order instead.
+`G[n]`: `mix_gain_trace()` returns an error when the chain contains a `Filter` stage.
+Exact attribution replays `Chain::stage_models()` in processing order instead.
 
 ### Attribution
 
@@ -47,6 +48,16 @@ A filter doesn't commute with a time-varying gain, so `Filter` stages aren't fol
    residual, `10 log10(E[sum_k y_k - y_mix] / E[y_mix])`, is reported. A residual above
    `max_residual_db` (default -60 dB) fails the run. In practice it is about -150 dB,
    because the chain runs in f32 and attribution runs in f64.
+   - Residual exactly zero: `-inf` internally. The JSON reports `worst_residual_db: null`
+     with `exact: true`, and the check has `value: null, status: pass, note: "exact"`, so it
+     can't be confused with missing data.
+   - Non-zero residual against a silent mix output (`res > 0, E[y_mix] = 0`): `+inf`, a
+     failure. Any non-finite output or attributed sample makes the residual NaN, also a
+     failure. Both set `attribution.non_finite: true`, report `worst_residual_db: null`
+     and fail the check with `note: "non_finite"`.
+   - A stage that claims a model it doesn't implement (a gain trace that doesn't match
+     `process`, a claimed delay that isn't applied) fails this check
+     (`lying_stages_fail_attribution_residual`).
 
 `Opaque` stages make attribution refuse to run (`opaque_stage_is_refused`).
 
@@ -54,19 +65,24 @@ A filter doesn't commute with a time-varying gain, so `Filter` stages aren't fol
 
 The attribution API takes a `ChainFactory` that builds the chain for
 `ChainVariant::Processed` and for `ChainVariant::Reference`, which is the same chain with
-the self-attenuator disabled. With `Baseline::Reference` (the default), anything the two
-runs share, such as static gain, fixed filters or compressors, cancels, so the metrics
-isolate the self-attenuator. `Baseline::Input` compares against the unprocessed,
+the self-attenuator disabled. With `Baseline::Reference` (the default), only static gains
+and fixed linear filters common to both runs cancel exactly. Signal-dependent stages
+(compressors, limiters) see a different input once the self-attenuator acts, so their gain
+differs between the runs. That difference is counted against the processed chain, not
+cancelled. `Baseline::Input` compares against the unprocessed,
 latency-aligned input. In manifests, `[chain] reference` gives the reference chain spec
 and defaults to `processed`.
 
 ### Hard clipping
 
 Attribution is linear, so it cannot model clipping. Samples with `|y| >= clip_level`
-(default 1.0) are counted separately for the processed output, the reference output and
-the input mix (a mixing error upstream). The first clipped time is reported, and events
+(default 1.0) are counted separately for the processed output, the reference output, the
+false-trigger (enemy-only) outputs and the input mix (a mixing error upstream). Non-finite
+(NaN/inf) output samples count as clipped. The first clipped time is reported, and events
 whose window contains a clipped output sample get `clipped = true`. With
-`fail_on_clipping` (default `true`), any clipped processed output fails the run.
+`fail_on_clipping` (default `true`), any clipped processed, reference or false-trigger
+output fails the run (`output_clipped_samples`, `reference_output_clipped_samples`,
+`false_trigger_output_clipped_samples`).
 
 ## 2. Per-event levels
 
@@ -76,17 +92,32 @@ is `[round(start*fs), round(end*fs))`, clamped to the stem.
 Event gain is energy-weighted over the window, summed over both channels:
 
 ```
-gain_dB(stem, event) = 10 log10( E_processed(window) / E_baseline(window) ) + N
+gain_dB(stem, event) = max( 10 log10( E_processed(window) / E_baseline(window) ), -120 )
 E(window) = sum_{n in window} (L[n]^2 + R[n]^2)
 ```
 
-The report also carries the raw `gain_vs_input_db` and `gain_vs_reference_db` without `N`.
+A muted event (`E_processed = 0`, baseline non-silent) reads as the -120 dB floor
+(`FLOOR_DB`), i.e. 120 dB of loss. It fails every loss check and is never dropped from a
+median. The gain is undefined (`None`, "unmeasurable") only when the baseline window is
+silent. A non-finite processed energy gives NaN, which fails the check it lands in.
 
-**Loudness normalisation `N` (R3).** With `loudness_normalize` (default `true`),
+The report also carries `gain_vs_input_db` and `gain_vs_reference_db` for every event.
+
+**Loudness normalisation `N` (R3).** Gates always use the raw (un-normalised) numbers, so
+normalisation can never hide damage. With `loudness_normalize` (default `false`, since the
+default reference baseline already removes shared static gain),
 `N = 10 log10(E_baseline_mix / E_processed_mix)` is measured over every sample outside
-all self-event windows. A global makeup gain or volume shift then doesn't count as
-enemy loss, and the self duck itself is not credited back. The false-trigger pass is never
-normalised. `N` is reported as `attribution.normalization_db`.
+each self-event window widened by `normalization_guard_s` (default 0.25 s) on both sides,
+and outside every enemy event in a known-limit stratum. Excluding these regions means a
+duck's release tail and a known-limit loss don't leak into `N`. `N` is reported as
+`attribution.normalization_db`. The normalised values (`atten_normalized_db`,
+`loss_normalized_db` = raw minus `N`) are logged next to the raw ones. `|N|` is reported as
+the `loudness_normalization_abs_db` check: gated against `max_abs_normalization_db` if
+set, logged otherwise. The false-trigger pass is never normalised.
+
+Pinned by `long_release_tail_into_isolated_enemy_fails_with_or_without_normalization` (a
+200 ms release tailing into an isolated enemy fails `enemy_isolated_loss_db`) and
+`ducking_known_limit_strata_does_not_leak_into_other_strata`.
 
 ## 3. Metrics and sign conventions
 
@@ -104,7 +135,8 @@ normalised. `N` is reported as `attribution.normalization_db`.
 
 **Strata.** Azimuth is folded to 0..=180° (left/right ignored) and snapped to the
 nearest bin of `{0, 45, 90, 135, 180}`. Distance is snapped to the nearest of
-`{5, 15, 25}` m. That gives 15 strata, labelled `az90_d15` and so on.
+`{5, 15, 25}` m. Ties break upward (10 m -> 15 m, which is gated; 22.5° -> 45°). That
+gives 15 strata, labelled `az90_d15` and so on.
 
 ### ILD
 
@@ -161,10 +193,21 @@ Python is not needed at test time.
 
 ## 4. Aggregation and the pass rule (R2)
 
-Aggregation is the median across events (finite values only; even counts average the two
-middle values) of the per-event, energy-weighted values, per stratum or per self class.
-Each check in the report has `metric, stratum, n, value, comparison, threshold, status`,
-where `status` is one of `pass | fail | logged | no_data`.
+Aggregation is the median across events of the per-event, energy-weighted values, per
+stratum or per self class. Even counts average the two middle values. Undefined values
+(`None`) are skipped. A NaN poisons the median to NaN (fails), and floored values (-120 dB)
+take part like any other value. `n` is the number of values actually aggregated, and
+`events` is the number of events in the group. Each check in the report has
+`metric, stratum, n, events, value, comparison, threshold, status, note`, where `status` is
+one of:
+
+- `pass` / `fail`: threshold met / missed.
+- `logged`: reported, not gated.
+- `no_data`: no events in this group.
+- `unmeasurable`: events exist but the metric is undefined for all of them (silent
+  baseline, no energy in the ITD band, STOI too short).
+
+Threshold class keys are case-insensitive, like event classes (both are lowercased).
 
 | Check | Group | Rule (default) |
 |---|---|---|
@@ -175,15 +218,28 @@ where `status` is one of `pass | fail | logged | no_data`.
 | `overlap_dser_db` | per stratum | `> 0.0` |
 | `false_trigger_loss_db` / `abs_dild` / `abs_ditd` | per stratum | `<= 1.0` / `<= 0.5` / `<= 20` |
 | `voip_stoi_delta` | all | `>= voip_min_stoi_delta` if set, else logged |
-| `attribution_residual_db` | all | `<= max_residual_db` (-60) |
-| `output_clipped_samples` | all | `<= 0` if `fail_on_clipping`, else logged |
+| `attribution_residual_db` | all | `<= max_residual_db` (-60); non-finite fails |
+| `output_clipped_samples`, `reference_output_clipped_samples`, `false_trigger_output_clipped_samples` | all | `<= 0` if `fail_on_clipping`, else logged |
+| `loudness_normalization_abs_db` | all | only with `loudness_normalize`: `<= max_abs_normalization_db` if set, else logged |
 
-`known_limit_strata` (default `az0_d5`, `az180_d5`; R2: 0/180° gated only at ≥ 10 m)
-have their enemy-loss checks logged, not gated.
+`known_limit_strata` (default `az0_d5`, `az180_d5`; R2: 0/180° loss gated only at ≥ 10 m,
+5 m dead-ahead/behind logged as a known Phase-1 limit) have their enemy-loss checks
+(isolated and false-trigger) logged, not gated. Their |dILD|/|dITD| checks stay gated. Their
+`overlap_dser_db` is logged too: R2 sets no per-stratum dSER target for them, and a 5 m
+dead-ahead enemy shares the self sound's centre image, so a positive dSER can't be
+expected there. A known-limit stratum with > 1 dB loss stays `logged` while the same loss
+in `az0_d15` fails (`known_limit_strata_loss_is_logged_but_other_strata_are_gated`).
 
-**Pass** means that every check is `pass` or `logged`. A stratum with no events is
-`no_data`, which fails when `require_full_coverage` is set (default `true`) and is
-ignored otherwise.
+**Pass** means that every check is `pass` or `logged`. Coverage rules:
+
+- Logged (ungated) checks never fail the run, whatever their status.
+- Gated per-stratum checks with `no_data` fail when `require_full_coverage` is set
+  (default `true`) and are ignored otherwise. A gated check that is `unmeasurable` (events
+  present, metric undefined) always fails.
+- Gated self classes (those with a `self_min_atten_db` target: gunshot, running) are
+  always required. Missing data fails the run even with `require_full_coverage = false`.
+- If `voip_min_stoi_delta` is set and there is no VoIP stem (or STOI is unmeasurable),
+  the run fails as a missing required input.
 
 ## 5. `dsp-eval score` and the frozen-test-set guard (R8)
 
@@ -195,12 +251,29 @@ The manifest format is documented at the top of `crates/dsp-eval/src/manifest.rs
 WAVs are 48 kHz stereo, with paths relative to the manifest. The report is JSON with a
 `schema_version`, per-event tables, per-stratum checks and an overall `pass`.
 
+`split` is mandatory (`dev` or `held_out`, no default). Stem paths must be relative and
+must not contain `..`. A `dev` manifest whose stems resolve under a directory containing a
+`HELD_OUT` marker file is refused.
+
 If the manifest has `split = "held_out"`, the command refuses to run unless
-`--held-out-ack` is given a non-empty reason. When the ack is given, it appends one JSON
-Lines entry to the evaluation log: `timestamp` (UTC, RFC 3339), `git_sha` (`git rev-parse
-HEAD`, plus `-dirty` if the tree is modified), `reason`, `manifest`, `split`, `chain`, and
-`outcome` (`pass`, `fail` or `error: …`). The log defaults to
-`evaluation-log.jsonl` next to the manifest.
+`--held-out-ack` is given a non-empty reason. An acknowledged run always appends two JSON
+Lines entries to the canonical `evaluation-log.jsonl` next to the manifest. `--eval-log`
+only adds a second copy and never replaces it.
+
+1. An `intent` line is written before any stem is read or any report is written. If it
+   can't be written, the run aborts.
+2. A `result` line is written after scoring, with `outcome` (`pass`, `fail` or
+   `error: …`). The report is written only after the intent line is logged.
+
+Both lines share a `run_id` and carry `timestamp` (UTC, RFC 3339), `git_sha` (embedded at
+build time by `build.rs`, plus `-dirty` if the tree had uncommitted changes, so it doesn't
+depend on the working directory), `reason`, `manifest`, `manifest_sha256`,
+`thresholds_sha256`, `score_config_sha256` (canonical JSON of the effective config), the
+SHA-256 of every stem file, `split` and `chain`.
+
+The guard prevents accidents and casual misuse: scoring the test set without noticing, or
+tuning against it unlogged. It is not a security boundary. Anyone who can edit the
+manifest, the log or the code locally can defeat it.
 
 ## 6. Assumptions and known limits
 
@@ -218,8 +291,13 @@ HEAD`, plus `-dirty` if the tree is modified), `reason`, `manifest`, `split`, `c
   dITD are mainly a bug guard for L/R-asymmetric processing.
 - ITD needs energy in the 200–1500 Hz band. Events without it give `None`, which is
   excluded from medians. Very short windows resolve few bins and are less reliable.
-- Loudness normalisation assumes the non-self-event regions are representative of the
-  global level. A mix with self events nearly everywhere leaves `N` poorly conditioned.
+- Loudness normalisation (opt-in, logged only) assumes the regions outside guarded self
+  events are representative of the global level. A mix with self events nearly everywhere
+  leaves `N` unmeasurable (`None`).
+- ITD is `None` (unmeasurable) for non-finite input, and when the correlation peak sits on
+  the ±`max_itd_us` edge, where it would be biased toward the edge. Band bins more than
+  120 dB below the strongest band bin are dropped before PHAT weighting, so they aren't
+  amplified to unit magnitude.
 - STOI follows pystoi semantics: fewer than 30 non-silent frames is an error, where pystoi
   returns 1e-5 with a warning.
 - The golden tests use synthetic signals and a stand-in ducker defined in the tests. They

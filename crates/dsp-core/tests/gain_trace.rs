@@ -167,3 +167,31 @@ fn chain_reports_models_and_refuses_opaque_stages() {
         Err(TraceError::Truncated { .. })
     ));
 }
+
+/// Fixed FIR stage (pass-through processing is irrelevant here; only its model matters).
+struct Fir(dsp_core::FixedFilter);
+
+impl AudioStage for Fir {
+    fn prepare(&mut self, _sample_rate: u32, _max_block: usize) {}
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+    fn reset(&mut self) {}
+    fn linear_model(&self) -> LinearModel<'_> {
+        LinearModel::Filter(&self.0)
+    }
+}
+
+#[test]
+fn mix_gain_trace_refuses_filters_but_validation_accepts_them() {
+    let mut chain = Chain::new(vec![
+        Box::new(Gain::new(-6.0)),
+        Box::new(Fir(dsp_core::FixedFilter::Fir(vec![0.5, 0.5]))),
+    ]);
+    chain.prepare(SR, 64);
+    chain.enable_gain_trace(100);
+    let mut l = vec![0.1; 64];
+    let mut r = vec![0.1; 64];
+    chain.process(&mut l, &mut r);
+    // A filter does not commute with a time-varying gain: no misleading per-sample product.
+    assert_eq!(chain.mix_gain_trace(), Err(TraceError::Filter { index: 1 }));
+    assert_eq!(chain.validate_traces(), Ok(()));
+}

@@ -1,7 +1,7 @@
 //! `dsp-eval score` manifests and the frozen-test-set guard (plan R8).
 //!
 //! ```toml
-//! split = "dev"                 # "dev" (default) | "held_out"
+//! split = "dev"                 # required: "dev" | "held_out"
 //!
 //! [chain]
 //! processed = "gain:-6"         # same syntax as `dsp-eval process --chain`
@@ -10,7 +10,7 @@
 //! [[stems]]
 //! name = "me"
 //! role = "self"                 # self | enemy | ambient | voip
-//! wav = "me.wav"                # relative to the manifest; 48 kHz stereo
+//! wav = "me.wav"                # relative to the manifest, no `..`; 48 kHz stereo
 //! events = [
 //!   { start_s = 0.5, end_s = 0.7, class = "gunshot" },
 //! ]
@@ -18,23 +18,38 @@
 //! [score]                       # optional ScoreConfig overrides
 //! baseline = "reference"
 //! ```
+//!
+//! # Frozen-test-set guard
+//!
+//! A `held_out` manifest is scored only with `--held-out-ack <reason>`. Every acknowledged run
+//! appends two JSON lines to `evaluation-log.jsonl` next to the manifest (always; `--eval-log`
+//! only adds a second copy): an `intent` line *before* any stem is read or any report is
+//! written, and a `result` line afterwards. Both carry the build's git SHA (embedded at
+//! compile time), the manifest content hash, the effective score-config/threshold hashes and
+//! every stem file's hash. Stem paths must be relative without `..`, and a `dev` manifest
+//! whose stems resolve under a directory containing a `HELD_OUT` marker file is refused.
+//!
+//! The guard prevents accidents and casual misuse (scoring the test set without noticing,
+//! tuning against it unlogged). It is not a security boundary: anyone who can edit the
+//! manifest, the log or this code locally can defeat it.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::attribution::{ChainFactory, ChainVariant, Stereo};
 use crate::score::{EventLabel, ScoreConfig, Stem, StemRole};
 use crate::{read_stereo_wav, ChainSpec, EvalError};
 use dsp_core::Chain;
 
-/// Which data split a manifest evaluates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Which data split a manifest evaluates. Mandatory in every manifest (no default), so a
+/// held-out manifest cannot lose its guard by omission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Split {
-    /// Development data: no guard.
-    #[default]
+    /// Development data: no ack needed (refused if a stem lies under a `HELD_OUT` marker).
     Dev,
     /// Frozen held-out test set: needs an explicit acknowledgement and is logged.
     HeldOut,
@@ -70,8 +85,7 @@ pub struct StemEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    /// Data split.
-    #[serde(default)]
+    /// Data split (required).
     pub split: Split,
     /// Chains.
     pub chain: ChainSection,
@@ -115,7 +129,20 @@ pub enum ManifestError {
     /// `--held-out-ack` given with an empty reason.
     #[error("--held-out-ack needs a non-empty reason")]
     EmptyAck,
+    /// A `dev` manifest points at stems inside a held-out directory.
+    #[error(
+        "stem {stem:?} resolves under {marker_dir}, which contains a HELD_OUT marker; mark the manifest split = \"held_out\""
+    )]
+    HeldOutMarker {
+        /// Offending stem name.
+        stem: String,
+        /// Directory holding the `HELD_OUT` marker.
+        marker_dir: PathBuf,
+    },
 }
+
+/// Name of the marker file that flags a directory tree as held-out data.
+pub const HELD_OUT_MARKER: &str = "HELD_OUT";
 
 impl Manifest {
     /// Read and parse `path`.
@@ -149,6 +176,21 @@ impl Manifest {
                 "duplicate stem name {:?}",
                 w[0]
             )));
+        }
+        for e in &m.stems {
+            let escapes = e.wav.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            });
+            if escapes || e.wav.as_os_str().is_empty() {
+                return Err(ManifestError::Invalid(format!(
+                    "stem {:?}: wav path {} must be relative to the manifest without `..`",
+                    e.name,
+                    e.wav.display()
+                )));
+            }
         }
         m.factory()?;
         Ok(m)
@@ -232,27 +274,62 @@ pub fn held_out_guard(split: Split, ack: Option<&str>) -> Result<Option<String>,
     }
 }
 
-/// One line of the evaluation log (JSON Lines).
+/// Phase of an evaluation-log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogPhase {
+    /// Written before any stem is read or any report written.
+    Intent,
+    /// Written after scoring (or after scoring failed).
+    Result,
+}
+
+/// SHA-256 of one stem file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StemHash {
+    /// Stem name.
+    pub name: String,
+    /// Path as written in the manifest.
+    pub wav: PathBuf,
+    /// Hex SHA-256 of the file bytes.
+    pub sha256: String,
+}
+
+/// One line of the evaluation log (JSON Lines). Each acknowledged run writes an
+/// [`LogPhase::Intent`] line and then a [`LogPhase::Result`] line with the same `run_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalLogEntry {
+    /// Correlates the intent and result lines of one run.
+    pub run_id: String,
+    /// Intent or result.
+    pub phase: LogPhase,
     /// UTC time, RFC 3339.
     pub timestamp: String,
-    /// `git rev-parse HEAD` of the working directory (`unknown` outside a repo), with
-    /// `-dirty` appended when the tree has uncommitted changes.
+    /// Git commit the `dsp-eval` binary was built from (`-dirty` if the tree had uncommitted
+    /// changes at build time; `unknown` outside a checkout). See [`BUILD_GIT_SHA`].
     pub git_sha: String,
     /// The `--held-out-ack` reason.
     pub reason: String,
     /// Manifest path as given.
     pub manifest: String,
+    /// Hex SHA-256 of the manifest file bytes.
+    pub manifest_sha256: String,
+    /// Hex SHA-256 of the effective thresholds (canonical JSON).
+    pub thresholds_sha256: String,
+    /// Hex SHA-256 of the full effective score config (canonical JSON).
+    pub score_config_sha256: String,
+    /// Every stem file's hash, in manifest order.
+    pub stems: Vec<StemHash>,
     /// Split evaluated.
     pub split: Split,
     /// Chain description.
     pub chain: String,
-    /// `pass`, `fail`, or `error: <message>`.
-    pub outcome: String,
+    /// Result lines only: `pass`, `fail`, or `error: <message>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
-/// Append `entry` as one JSON line to `path` (created if missing).
+/// Append `entry` as one JSON line to `path` (created if missing) and fsync.
 pub fn append_eval_log(path: &Path, entry: &EvalLogEntry) -> Result<(), ManifestError> {
     let io = |source| ManifestError::Io {
         path: path.to_owned(),
@@ -269,23 +346,16 @@ pub fn append_eval_log(path: &Path, entry: &EvalLogEntry) -> Result<(), Manifest
     f.sync_all().map_err(io)
 }
 
-/// Current git commit of the working directory, `-dirty` if modified, else `unknown`.
-pub fn git_sha() -> String {
-    let run = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    };
-    match run(&["rev-parse", "HEAD"]) {
-        Some(sha) if !sha.is_empty() => match run(&["status", "--porcelain"]) {
-            Some(s) if !s.is_empty() => format!("{sha}-dirty"),
-            _ => sha,
-        },
-        _ => "unknown".to_owned(),
-    }
+/// Git commit this crate was built from, embedded by `build.rs` (`-dirty` / `unknown` as in
+/// [`EvalLogEntry::git_sha`]). Independent of the caller's working directory.
+pub const BUILD_GIT_SHA: &str = env!("DSP_EVAL_GIT_SHA");
+
+/// Hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// `secs` since the Unix epoch as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -328,7 +398,8 @@ pub struct ScoreRun<'a> {
     pub out: &'a Path,
     /// `--held-out-ack` reason.
     pub held_out_ack: Option<&'a str>,
-    /// Evaluation log; defaults to `evaluation-log.jsonl` next to the manifest.
+    /// Extra copy of the evaluation log. The canonical `evaluation-log.jsonl` next to the
+    /// manifest is always written; this never replaces it.
     pub eval_log: Option<&'a Path>,
 }
 
@@ -343,48 +414,130 @@ pub enum ScoreRunError {
     Score(#[from] crate::score::ScoreError),
 }
 
-/// Load, guard, score and write the report. Held-out runs (and only those, after the guard
-/// accepted them) append an [`EvalLogEntry`] whatever the outcome; an acknowledged dev run is
-/// logged too.
+/// Canonical evaluation log for a manifest: `evaluation-log.jsonl` in its directory.
+pub fn canonical_eval_log(manifest: &Path) -> PathBuf {
+    manifest
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("evaluation-log.jsonl")
+}
+
+/// Refuse a `dev` manifest any of whose stems resolves (symlinks followed) under a
+/// directory containing a [`HELD_OUT_MARKER`] file.
+pub fn check_held_out_markers(manifest: &Manifest, base_dir: &Path) -> Result<(), ManifestError> {
+    if manifest.split != Split::Dev {
+        return Ok(());
+    }
+    for e in &manifest.stems {
+        let path = base_dir.join(&e.wav);
+        let resolved = std::fs::canonicalize(&path).map_err(|source| ManifestError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if let Some(dir) = resolved
+            .ancestors()
+            .skip(1)
+            .find(|d| d.join(HELD_OUT_MARKER).exists())
+        {
+            return Err(ManifestError::HeldOutMarker {
+                stem: e.name.clone(),
+                marker_dir: dir.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn hash_json<T: Serialize>(v: &T) -> String {
+    sha256_hex(&serde_json::to_vec(v).expect("config serialises"))
+}
+
+/// Load, guard, score and write the report.
+///
+/// Order for an acknowledged run (held-out, or dev with `--held-out-ack`): guard -> hash
+/// manifest/config/stems -> append the intent line to the canonical log (and the optional
+/// copy) -> read stems, score, write the report -> append the result line, whatever the
+/// outcome. A failure to write the intent line aborts before any scoring.
 pub fn score_manifest(run: &ScoreRun<'_>) -> Result<crate::score::Report, ScoreRunError> {
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| ManifestError::Io { path, source }
+    };
+    let manifest_bytes = std::fs::read(run.manifest).map_err(io(run.manifest))?;
     let manifest = Manifest::load(run.manifest)?;
-    let reason = held_out_guard(manifest.split, run.held_out_ack)?;
     let base_dir = run.manifest.parent().unwrap_or(Path::new("."));
+    check_held_out_markers(&manifest, base_dir)?;
+    let reason = held_out_guard(manifest.split, run.held_out_ack)?;
     let factory = manifest.factory()?;
 
-    let result = (|| -> Result<crate::score::Report, ScoreRunError> {
+    let score = || -> Result<crate::score::Report, ScoreRunError> {
         let stems = manifest.load_stems(base_dir)?;
         let report = crate::score::score(&stems, &factory, &manifest.score)?;
         let json = serde_json::to_string_pretty(&report).expect("report serialises");
-        std::fs::write(run.out, json + "\n").map_err(|source| ManifestError::Io {
-            path: run.out.to_owned(),
-            source,
-        })?;
+        std::fs::write(run.out, json + "\n").map_err(io(run.out))?;
         Ok(report)
-    })();
+    };
 
-    if let Some(reason) = reason {
-        let log_path = run
-            .eval_log
-            .map(Path::to_owned)
-            .unwrap_or_else(|| base_dir.join("evaluation-log.jsonl"));
-        let outcome = match &result {
-            Ok(r) if r.pass => "pass".to_owned(),
-            Ok(_) => "fail".to_owned(),
-            Err(e) => format!("error: {e}"),
+    let Some(reason) = reason else {
+        return score();
+    };
+
+    let mut logs = vec![canonical_eval_log(run.manifest)];
+    if let Some(extra) = run.eval_log {
+        let same = match (
+            std::fs::canonicalize(&logs[0]),
+            std::fs::canonicalize(extra),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => extra == logs[0],
         };
-        append_eval_log(
-            &log_path,
-            &EvalLogEntry {
-                timestamp: now_rfc3339(),
-                git_sha: git_sha(),
-                reason,
-                manifest: run.manifest.display().to_string(),
-                split: manifest.split,
-                chain: factory.describe(),
-                outcome,
-            },
-        )?;
+        if !same {
+            logs.push(extra.to_owned());
+        }
+    }
+    let mut stems = Vec::with_capacity(manifest.stems.len());
+    for e in &manifest.stems {
+        let path = base_dir.join(&e.wav);
+        stems.push(StemHash {
+            name: e.name.clone(),
+            wav: e.wav.clone(),
+            sha256: sha256_hex(&std::fs::read(&path).map_err(io(&path))?),
+        });
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut entry = EvalLogEntry {
+        run_id: format!("{nanos:x}-{:x}", std::process::id()),
+        phase: LogPhase::Intent,
+        timestamp: now_rfc3339(),
+        git_sha: BUILD_GIT_SHA.to_owned(),
+        reason,
+        manifest: run.manifest.display().to_string(),
+        manifest_sha256: sha256_hex(&manifest_bytes),
+        thresholds_sha256: hash_json(&manifest.score.thresholds),
+        score_config_sha256: hash_json(&manifest.score),
+        stems,
+        split: manifest.split,
+        chain: factory.describe(),
+        outcome: None,
+    };
+    for log in &logs {
+        append_eval_log(log, &entry)?;
+    }
+
+    let result = score();
+
+    entry.phase = LogPhase::Result;
+    entry.timestamp = now_rfc3339();
+    entry.outcome = Some(match &result {
+        Ok(r) if r.pass => "pass".to_owned(),
+        Ok(_) => "fail".to_owned(),
+        Err(e) => format!("error: {e}"),
+    });
+    for log in &logs {
+        append_eval_log(log, &entry)?;
     }
     result
 }
@@ -443,12 +596,46 @@ mod tests {
             .describe()
             .contains("reference=gain:-6"));
 
-        let base = "[chain]\nprocessed = \"identity\"\n";
+        let base = "split = \"dev\"\n[chain]\nprocessed = \"identity\"\n";
         let stem =
             |n: &str| format!("[[stems]]\nname = \"{n}\"\nrole = \"self\"\nwav = \"x.wav\"\n");
         assert!(Manifest::parse(base).is_err(), "no stems");
         assert!(Manifest::parse(&format!("{base}{}{}", stem("a"), stem("a"))).is_err());
         assert!(Manifest::parse(&format!("{base}bogus = 1\n{}", stem("a"))).is_err());
-        assert!(Manifest::parse(&format!("[chain]\nprocessed = \"eq:3\"\n{}", stem("a"))).is_err());
+        assert!(Manifest::parse(&format!(
+            "split = \"dev\"\n[chain]\nprocessed = \"eq:3\"\n{}",
+            stem("a")
+        ))
+        .is_err());
+        // `split` is mandatory: omitting it must not silently default to dev.
+        let no_split = format!("[chain]\nprocessed = \"identity\"\n{}", stem("a"));
+        assert!(Manifest::parse(&no_split).is_err());
+        assert!(Manifest::parse(&format!("{base}{}", stem("a"))).is_ok());
+    }
+
+    #[test]
+    fn rejects_absolute_and_parent_stem_paths() {
+        let m = |wav: &str| {
+            Manifest::parse(&format!(
+                "split = \"dev\"\n[chain]\nprocessed = \"identity\"\n[[stems]]\nname = \"a\"\nrole = \"self\"\nwav = \"{wav}\"\n"
+            ))
+        };
+        assert!(m("a.wav").is_ok());
+        assert!(m("./sub/a.wav").is_ok());
+        for bad in ["/abs/a.wav", "../a.wav", "sub/../../a.wav", ""] {
+            assert!(
+                matches!(m(bad), Err(ManifestError::Invalid(_))),
+                "{bad:?} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn sha256_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(BUILD_GIT_SHA == "unknown" || BUILD_GIT_SHA.len() >= 40);
     }
 }

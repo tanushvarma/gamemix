@@ -64,8 +64,10 @@ pub struct Stem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Baseline {
-    /// The same chain with the self-attenuator disabled (plan R3). Static gains, filters and
-    /// compressors common to both runs cancel.
+    /// The same chain with the self-attenuator disabled (plan R3). Only static gains and fixed
+    /// linear filters common to both runs cancel exactly; signal-dependent stages
+    /// (compressors, limiters) see a different input once the self-attenuator acts, so their
+    /// gain differs between the runs and is counted.
     #[default]
     Reference,
     /// The unprocessed, latency-aligned input stem.
@@ -106,8 +108,12 @@ pub struct Thresholds {
     pub false_trigger_max_loss_db: f64,
     /// Minimum VoIP STOI delta (processed - baseline); `None` = logged only.
     pub voip_min_stoi_delta: Option<f64>,
-    /// Strata whose enemy-loss checks are logged, not gated (known Phase-1 limits).
+    /// Strata whose enemy-loss and overlap-dSER checks are logged, not gated (known Phase-1
+    /// limits). Their dILD/dITD checks stay gated.
     pub known_limit_strata: Vec<StratumKey>,
+    /// Maximum |loudness normalisation offset|, dB, when normalisation is enabled; `None` =
+    /// logged only.
+    pub max_abs_normalization_db: Option<f64>,
 }
 
 impl Default for Thresholds {
@@ -123,6 +129,7 @@ impl Default for Thresholds {
             overlap_min_dser_db: 0.0,
             false_trigger_max_loss_db: 1.0,
             voip_min_stoi_delta: None,
+            max_abs_normalization_db: None,
             // 0/180 deg are gated only at >= 10 m (plan R2).
             known_limit_strata: vec![
                 StratumKey {
@@ -158,12 +165,17 @@ pub struct ScoreConfig {
     pub fail_on_clipping: bool,
     /// Attribution residual above this (dB re processed mix) fails the run.
     pub max_residual_db: f64,
-    /// Loudness normalisation (plan R3): remove the processed mix's level change against the
-    /// baseline mix, measured as an energy ratio over samples outside every self-event
-    /// window, from losses/attenuations/dSER. A global makeup gain or volume shift is then
-    /// not counted as enemy loss, while the self duck itself is not credited back. The
-    /// false-trigger pass is never normalised.
+    /// Loudness normalisation (plan R3), mainly for [`Baseline::Input`]: measure the
+    /// processed mix's level change against the baseline mix, `N`, and report
+    /// loudness-normalised attenuations/losses (`*_normalized_db`) next to the raw ones.
+    /// Normalised values are logged only; every gate uses raw values, so `N` can never hide
+    /// damage. `N` is measured over samples outside every self-event window widened by
+    /// `normalization_guard_s` on both sides and outside every enemy event in a known-limit
+    /// stratum. Off by default.
     pub loudness_normalize: bool,
+    /// Guard margin around self events excluded from the normalisation measurement, seconds
+    /// (covers attenuator attack/release tails).
+    pub normalization_guard_s: f64,
     /// Every stratum must have at least one event (missing strata fail the run).
     pub require_full_coverage: bool,
     /// Run the false-trigger pass on enemy-only stems.
@@ -181,7 +193,8 @@ impl Default for ScoreConfig {
             clip_level: 1.0,
             fail_on_clipping: true,
             max_residual_db: -60.0,
-            loudness_normalize: true,
+            loudness_normalize: false,
+            normalization_guard_s: 0.25,
             require_full_coverage: true,
             false_trigger: true,
         }
@@ -216,11 +229,20 @@ impl ScoreConfig {
     }
 }
 
+/// Nearest bin centre; exact ties go to the larger bin (e.g. 10 m between 5 and 15 m -> 15 m,
+/// which is the gated side for the known-limit strata).
 fn nearest(bins: &[f64], v: f64) -> f64 {
-    bins.iter()
-        .copied()
-        .min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()))
-        .unwrap_or(v)
+    let mut best: Option<f64> = None;
+    for &b in bins {
+        best = match best {
+            None => Some(b),
+            Some(c) => {
+                let (db, dc) = ((b - v).abs(), (c - v).abs());
+                Some(if db < dc || (db == dc && b > c) { b } else { c })
+            }
+        };
+    }
+    best.unwrap_or(v)
 }
 
 /// Enemy event regime (plan R2).
@@ -250,9 +272,11 @@ pub struct SelfEventResult {
     pub gain_vs_input_db: Option<f64>,
     /// Processed vs reference chain, dB (raw).
     pub gain_vs_reference_db: Option<f64>,
-    /// Attenuation against the configured baseline (normalised if enabled), dB; positive =
-    /// turned down.
+    /// Attenuation against the configured baseline (raw, gated), dB; positive = turned down.
+    /// A muted event reads as `-FLOOR_DB` (120 dB) attenuation.
     pub atten_db: Option<f64>,
+    /// `atten_db` minus the loudness normalisation offset (logged only; `None` if disabled).
+    pub atten_normalized_db: Option<f64>,
     /// A clipped output sample falls in the event window.
     pub clipped: bool,
 }
@@ -283,11 +307,16 @@ pub struct EnemyEventResult {
     pub gain_vs_input_db: Option<f64>,
     /// Processed vs reference chain, dB (raw).
     pub gain_vs_reference_db: Option<f64>,
-    /// Loss against the configured baseline (normalised if enabled), dB; positive = lost.
+    /// Loss against the configured baseline (raw, gated), dB; positive = lost. A muted event
+    /// reads as `-FLOOR_DB` (120 dB) loss.
     pub loss_db: Option<f64>,
+    /// `loss_db` minus the loudness normalisation offset (logged only; `None` if disabled or
+    /// in the false-trigger pass).
+    pub loss_normalized_db: Option<f64>,
     /// Overlap regime: self-stem gain over this event's window against the baseline, dB.
     pub self_gain_db: Option<f64>,
     /// Overlap regime: `enemy_gain_db - self_gain_db`; positive = improvement.
+    /// Unaffected by loudness normalisation (a common offset cancels).
     pub dser_db: Option<f64>,
     /// ILD(processed) - ILD(baseline), dB.
     pub dild_db: Option<f64>,
@@ -331,8 +360,11 @@ pub enum Status {
     Fail,
     /// Reported, not gated.
     Logged,
-    /// No events in this stratum.
+    /// No events in this group.
     NoData,
+    /// Events exist but the metric is undefined for all of them (e.g. silent baseline, no
+    /// energy in the ITD band, STOI too short).
+    Unmeasurable,
 }
 
 /// One row of the pass/fail table.
@@ -342,7 +374,9 @@ pub struct Check {
     pub metric: String,
     /// Stratum label (`az90_d15`, a self class, or `all`).
     pub stratum: String,
-    /// Events aggregated.
+    /// Events in the group.
+    pub events: usize,
+    /// Values actually aggregated (events whose metric is defined).
     pub n: usize,
     /// Aggregated value (median across events unless stated otherwise).
     pub value: Option<f64>,
@@ -352,17 +386,32 @@ pub struct Check {
     pub threshold: f64,
     /// Outcome.
     pub status: Status,
+    /// Disambiguates a `null` value: `exact` (attribution residual is exactly zero) or
+    /// `non_finite` (NaN/inf output or residual).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// This row fails the run: a gated `fail`, a gated `unmeasurable`, or a gated `no_data`
+    /// where data is required.
+    pub fails_run: bool,
 }
 
 /// Attribution sanity summary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttributionSummary {
-    /// Worst residual over every chain run (mix and false-trigger), dB; `None` = exact.
+    /// Worst finite residual over every chain run (mix and false-trigger), dB; `None` when
+    /// every run is exact or a run is non-finite (see `exact` / `non_finite`).
     pub worst_residual_db: Option<f64>,
+    /// Every run's attributed stems sum to its output exactly.
+    pub exact: bool,
+    /// Some run produced a NaN/inf output sample or residual (always fails).
+    pub non_finite: bool,
+    /// Non-finite output samples over every run.
+    pub non_finite_output_samples: usize,
     /// Limit from the config.
     pub max_residual_db: f64,
-    /// Level offset added to processed gains by loudness normalisation, dB (0 if disabled).
-    pub normalization_db: f64,
+    /// Loudness normalisation offset `N`, dB, added to processed gains in the
+    /// `*_normalized_db` fields; `None` if disabled or unmeasurable (no usable samples).
+    pub normalization_db: Option<f64>,
 }
 
 /// Hard-clipping summary (plan R3: flagged separately; attribution cannot model clipping).
@@ -372,6 +421,9 @@ pub struct ClippingSummary {
     pub output_clipped_samples: usize,
     /// First such sample, seconds (input time).
     pub first_output_clipped_s: Option<f64>,
+    /// Output samples at/above the clip level over every false-trigger run (processed and
+    /// reference chains).
+    pub false_trigger_output_clipped_samples: usize,
     /// Reference-chain output samples at/above the clip level.
     pub reference_output_clipped_samples: usize,
     /// Input mix samples at/above the clip level (a mixing error upstream).
@@ -454,31 +506,55 @@ fn window(ev: &EventLabel, len: usize) -> Range<usize> {
     s..e.max(s)
 }
 
+/// Lowest gain an event can read, dB. A processed event that is silent (or 120 dB down)
+/// against an audible baseline reads exactly this, so it fails loss checks instead of being
+/// dropped as undefined.
+pub const FLOOR_DB: f64 = -120.0;
+
+/// Event gain `10 log10(num / den)` floored at [`FLOOR_DB`]. `None` (unmeasurable) only when
+/// the baseline `den` is silent; a non-finite `num` yields NaN, which fails every check.
 fn ratio_db(num: f64, den: f64) -> Option<f64> {
-    (num > 0.0 && den > 0.0).then(|| 10.0 * (num / den).log10())
+    if !num.is_finite() {
+        return Some(f64::NAN);
+    }
+    if !(den.is_finite() && den > 0.0) {
+        return None;
+    }
+    Some(if num > 0.0 {
+        (10.0 * (num / den).log10()).max(FLOOR_DB)
+    } else {
+        FLOOR_DB
+    })
 }
 
 fn overlaps(a: &EventLabel, b: &EventLabel) -> bool {
     a.start_s < b.end_s && b.start_s < a.end_s
 }
 
-/// Median of the finite values; `None` if there are none.
+/// Median of the defined (`Some`) values; `None` if there are none. Infinite values take
+/// part like any other; any NaN makes the median NaN, so it fails every comparison.
 pub fn median(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
-    let mut v: Vec<f64> = values
-        .into_iter()
-        .flatten()
-        .filter(|x| x.is_finite())
-        .collect();
-    if v.is_empty() {
-        return None;
+    aggregate(values).0
+}
+
+/// [`median`] together with the number of values it aggregated.
+fn aggregate(values: impl IntoIterator<Item = Option<f64>>) -> (Option<f64>, usize) {
+    let mut v: Vec<f64> = values.into_iter().flatten().collect();
+    let n = v.len();
+    if n == 0 {
+        return (None, 0);
+    }
+    if v.iter().any(|x| x.is_nan()) {
+        return (Some(f64::NAN), n);
     }
     v.sort_by(f64::total_cmp);
-    let m = v.len() / 2;
-    Some(if v.len() % 2 == 1 {
+    let m = n / 2;
+    let med = if n % 2 == 1 {
         v[m]
     } else {
         0.5 * (v[m - 1] + v[m])
-    })
+    };
+    (Some(med), n)
 }
 
 struct Cues {
@@ -502,6 +578,24 @@ fn cues(processed: &Stereo, baseline: &Stereo, w: Range<usize>, cfg: &ItdConfig)
 fn validate(stems: &[Stem], cfg: &ScoreConfig) -> Result<(), ScoreError> {
     if cfg.azimuth_bins_deg.is_empty() || cfg.distance_bins_m.is_empty() {
         return Err(ScoreError::Config("strata bins must not be empty".into()));
+    }
+    if !(cfg.normalization_guard_s.is_finite() && cfg.normalization_guard_s >= 0.0) {
+        return Err(ScoreError::Config(
+            "normalization_guard_s must be finite and >= 0".into(),
+        ));
+    }
+    let mut keys: Vec<String> = cfg
+        .thresholds
+        .self_min_atten_db
+        .keys()
+        .map(|k| k.to_lowercase())
+        .collect();
+    keys.sort_unstable();
+    if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
+        return Err(ScoreError::Config(format!(
+            "self_min_atten_db has duplicate class {:?} (keys are case-insensitive)",
+            w[0]
+        )));
     }
     if !(cfg.itd.band_lo_hz > 0.0
         && cfg.itd.band_hi_hz > cfg.itd.band_lo_hz
@@ -551,6 +645,8 @@ pub fn score(
     let reference = run_attributed(factory, ChainVariant::Reference, &audio, cfg.clip_level)?;
     let len = processed.mix_out.len();
     let mut residuals = vec![processed.residual_db, reference.residual_db];
+    let mut non_finite_samples = processed.output_non_finite + reference.output_non_finite;
+    let mut ft_clipped = 0usize;
 
     let base_stem = |i: usize| -> &Stereo {
         match cfg.baseline {
@@ -567,22 +663,37 @@ pub fn score(
         Baseline::Input => &mix_in,
     };
     let normalization_db = if cfg.loudness_normalize {
-        let mut self_mask = vec![false; len];
-        for s in stems.iter().filter(|s| s.role == StemRole::SelfSound) {
+        let guard = (cfg.normalization_guard_s * SAMPLE_RATE as f64).round() as usize;
+        let mut mask = vec![false; len];
+        for s in stems {
             for ev in &s.events {
-                self_mask[window(ev, len)].fill(true);
+                let w = window(ev, len);
+                let known_limit = || {
+                    cfg.thresholds
+                        .known_limit_strata
+                        .contains(&cfg.stratum(ev.azimuth_deg, ev.distance_m))
+                };
+                match s.role {
+                    StemRole::SelfSound => {
+                        mask[w.start.saturating_sub(guard)..(w.end + guard).min(len)].fill(true)
+                    }
+                    StemRole::Enemy if known_limit() => mask[w].fill(true),
+                    _ => {}
+                }
             }
         }
         let outside = |x: &Stereo| -> f64 {
             (0..len)
-                .filter(|&i| !self_mask[i])
+                .filter(|&i| !mask[i])
                 .map(|i| x.left[i] * x.left[i] + x.right[i] * x.right[i])
                 .sum()
         };
-        ratio_db(outside(base_mix), outside(&processed.mix_out)).unwrap_or(0.0)
+        let (b, p) = (outside(base_mix), outside(&processed.mix_out));
+        (b.is_finite() && p.is_finite() && b > 0.0 && p > 0.0).then(|| 10.0 * (b / p).log10())
     } else {
-        0.0
+        None
     };
+    let normalized = |raw: Option<f64>| -> Option<f64> { Some(raw? - normalization_db?) };
 
     let clipped_in = |w: &Range<usize>, clipped: &[usize]| {
         let i = clipped.partition_point(|&c| c < w.start);
@@ -593,7 +704,7 @@ pub fn score(
         (
             ratio_db(e, audio[i].energy(w.clone())),
             ratio_db(e, reference.stems[i].energy(w.clone())),
-            ratio_db(e, base_stem(i).energy(w)).map(|g| g + normalization_db),
+            ratio_db(e, base_stem(i).energy(w)),
         )
     };
 
@@ -626,6 +737,7 @@ pub fn score(
                 gain_vs_input_db: gi,
                 gain_vs_reference_db: gr,
                 atten_db: gb.map(|g| -g),
+                atten_normalized_db: normalized(gb.map(|g| -g)),
                 clipped: clipped_in(&w, &processed.output_clipped),
             });
         }
@@ -645,8 +757,7 @@ pub fn score(
                 Regime::Isolated
             };
             let (self_gain_db, dser_db) = if regime == Regime::Overlap {
-                let sg = ratio_db(self_proc.energy(w.clone()), self_base.energy(w.clone()))
-                    .map(|g| g + normalization_db);
+                let sg = ratio_db(self_proc.energy(w.clone()), self_base.energy(w.clone()));
                 (sg, gb.zip(sg).map(|(e, s)| e - s))
             } else {
                 (None, None)
@@ -665,6 +776,7 @@ pub fn score(
                 gain_vs_input_db: gi,
                 gain_vs_reference_db: gr,
                 loss_db: gb.map(|g| -g),
+                loss_normalized_db: normalized(gb.map(|g| -g)),
                 self_gain_db,
                 dser_db,
                 dild_db: c.dild_db,
@@ -686,6 +798,8 @@ pub fn score(
             let r = run_attributed(factory, ChainVariant::Reference, one, cfg.clip_level)?;
             residuals.push(p.residual_db);
             residuals.push(r.residual_db);
+            non_finite_samples += p.output_non_finite + r.output_non_finite;
+            ft_clipped += p.output_clipped.len() + r.output_clipped.len();
             let base = match cfg.baseline {
                 Baseline::Reference => &r.mix_out,
                 Baseline::Input => &audio[i],
@@ -707,6 +821,7 @@ pub fn score(
                     gain_vs_input_db: ratio_db(e, audio[i].energy(w.clone())),
                     gain_vs_reference_db: ratio_db(e, r.mix_out.energy(w.clone())),
                     loss_db: ratio_db(e, base.energy(w.clone())).map(|g| -g),
+                    loss_normalized_db: None,
                     self_gain_db: None,
                     dser_db: None,
                     dild_db: c.dild_db,
@@ -740,13 +855,21 @@ pub fn score(
         }
     });
 
+    let non_finite =
+        non_finite_samples > 0 || residuals.iter().any(|r| r.is_nan() || *r == f64::INFINITY);
     let worst_residual = residuals
         .iter()
         .copied()
         .filter(|r| r.is_finite())
-        .fold(None, |acc: Option<f64>, r| {
-            Some(acc.map_or(r, |a| a.max(r)))
-        });
+        .reduce(f64::max);
+    let attribution = AttributionSummary {
+        worst_residual_db: if non_finite { None } else { worst_residual },
+        exact: !non_finite && worst_residual.is_none(),
+        non_finite,
+        non_finite_output_samples: non_finite_samples,
+        max_residual_db: cfg.max_residual_db,
+        normalization_db,
+    };
 
     let clipping = ClippingSummary {
         output_clipped_samples: processed.output_clipped.len(),
@@ -754,24 +877,21 @@ pub fn score(
             .output_clipped
             .first()
             .map(|&i| i as f64 / SAMPLE_RATE as f64),
+        false_trigger_output_clipped_samples: ft_clipped,
         reference_output_clipped_samples: reference.output_clipped.len(),
         input_clipped_samples: processed.input_clipped.len(),
     };
 
     let checks = build_checks(
         cfg,
-        worst_residual,
+        &attribution,
         &clipping,
         &self_events,
         &enemy_events,
         &false_trigger_events,
         voip.as_ref(),
     );
-    let pass = checks.iter().all(|c| match c.status {
-        Status::Fail => false,
-        Status::NoData => !cfg.require_full_coverage,
-        Status::Pass | Status::Logged => true,
-    });
+    let pass = checks.iter().all(|c| !c.fails_run);
 
     Ok(Report {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -781,11 +901,7 @@ pub fn score(
         latency_samples: processed.latency_samples,
         reference_latency_samples: reference.latency_samples,
         config: cfg.clone(),
-        attribution: AttributionSummary {
-            worst_residual_db: worst_residual,
-            max_residual_db: cfg.max_residual_db,
-            normalization_db,
-        },
+        attribution,
         clipping,
         self_events,
         enemy_events,
@@ -796,29 +912,47 @@ pub fn score(
     })
 }
 
+/// Whether a check gates the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Reported only; never fails the run (not even on missing data).
+    Logged,
+    /// Fails the run on a miss or when unmeasurable; on `no_data` only if `needs_data`.
+    Gated { needs_data: bool },
+}
+
 fn check(
     metric: &str,
     stratum: String,
-    n: usize,
-    value: Option<f64>,
+    events: usize,
+    (value, n): (Option<f64>, usize),
     comparison: Comparison,
     threshold: f64,
-    gated: bool,
+    gate: Gate,
 ) -> Check {
     let status = match value {
-        None => Status::NoData,
-        Some(_) if !gated => Status::Logged,
+        _ if events == 0 => Status::NoData,
+        None => Status::Unmeasurable,
+        Some(_) if gate == Gate::Logged => Status::Logged,
         Some(v) if comparison.holds(v, threshold) => Status::Pass,
         Some(_) => Status::Fail,
+    };
+    let fails_run = match (status, gate) {
+        (_, Gate::Logged) | (Status::Pass | Status::Logged, _) => false,
+        (Status::NoData, Gate::Gated { needs_data }) => needs_data,
+        (Status::Fail | Status::Unmeasurable, _) => true,
     };
     Check {
         metric: metric.to_owned(),
         stratum,
+        events,
         n,
         value,
         comparison,
         threshold,
         status,
+        note: None,
+        fails_run,
     }
 }
 
@@ -830,43 +964,75 @@ fn enemy_stratum_checks(
     max_loss_db: f64,
 ) {
     let t = &cfg.thresholds;
+    let gated = Gate::Gated {
+        needs_data: cfg.require_full_coverage,
+    };
     for key in cfg.all_strata() {
         let ev: Vec<_> = events.iter().filter(|e| e.stratum == key).collect();
         let n = ev.len();
-        let known_limit = t.known_limit_strata.contains(&key);
+        // R2 exempts only the loss check of the known-limit strata; cues stay gated.
+        let loss_gate = if t.known_limit_strata.contains(&key) {
+            Gate::Logged
+        } else {
+            gated
+        };
         out.push(check(
             &format!("{prefix}_loss_db"),
             key.label(),
             n,
-            median(ev.iter().map(|e| e.loss_db)),
+            aggregate(ev.iter().map(|e| e.loss_db)),
             Comparison::Le,
             max_loss_db,
-            !known_limit,
+            loss_gate,
         ));
         out.push(check(
             &format!("{prefix}_abs_dild_db"),
             key.label(),
             n,
-            median(ev.iter().map(|e| e.dild_db.map(f64::abs))),
+            aggregate(ev.iter().map(|e| e.dild_db.map(f64::abs))),
             Comparison::Le,
             t.enemy_max_abs_dild_db,
-            true,
+            gated,
         ));
         out.push(check(
             &format!("{prefix}_abs_ditd_us"),
             key.label(),
             n,
-            median(ev.iter().map(|e| e.ditd_us.map(f64::abs))),
+            aggregate(ev.iter().map(|e| e.ditd_us.map(f64::abs))),
             Comparison::Le,
             t.enemy_max_abs_ditd_us,
-            true,
+            gated,
         ));
+    }
+}
+
+fn residual_check(cfg: &ScoreConfig, a: &AttributionSummary) -> Check {
+    let (value, status, note) = if a.non_finite {
+        (None, Status::Fail, Some("non_finite"))
+    } else if a.exact {
+        (None, Status::Pass, Some("exact"))
+    } else {
+        let v = a.worst_residual_db.unwrap_or(f64::NAN);
+        let ok = Comparison::Le.holds(v, cfg.max_residual_db);
+        (Some(v), if ok { Status::Pass } else { Status::Fail }, None)
+    };
+    Check {
+        metric: "attribution_residual_db".into(),
+        stratum: "all".into(),
+        events: 1,
+        n: 1,
+        value,
+        comparison: Comparison::Le,
+        threshold: cfg.max_residual_db,
+        status,
+        note: note.map(str::to_owned),
+        fails_run: status == Status::Fail,
     }
 }
 
 fn build_checks(
     cfg: &ScoreConfig,
-    worst_residual: Option<f64>,
+    attribution: &AttributionSummary,
     clipping: &ClippingSummary,
     self_events: &[SelfEventResult],
     enemy_events: &[EnemyEventResult],
@@ -874,29 +1040,58 @@ fn build_checks(
     voip: Option<&VoipResult>,
 ) -> Vec<Check> {
     let t = &cfg.thresholds;
-    let mut out = Vec::new();
+    let mut out = vec![residual_check(cfg, attribution)];
 
-    // Attribution exactness: an exact run has no residual at all (None -> -inf, passes).
-    out.push(check(
-        "attribution_residual_db",
-        "all".into(),
-        0,
-        Some(worst_residual.unwrap_or(f64::NEG_INFINITY)),
-        Comparison::Le,
-        cfg.max_residual_db,
-        true,
-    ));
-    out.push(check(
-        "output_clipped_samples",
-        "all".into(),
-        clipping.output_clipped_samples,
-        Some(clipping.output_clipped_samples as f64),
-        Comparison::Le,
-        0.0,
-        cfg.fail_on_clipping,
-    ));
+    let clip_gate = if cfg.fail_on_clipping {
+        Gate::Gated { needs_data: false }
+    } else {
+        Gate::Logged
+    };
+    for (metric, count) in [
+        ("output_clipped_samples", clipping.output_clipped_samples),
+        (
+            "reference_output_clipped_samples",
+            clipping.reference_output_clipped_samples,
+        ),
+        (
+            "false_trigger_output_clipped_samples",
+            clipping.false_trigger_output_clipped_samples,
+        ),
+    ] {
+        out.push(check(
+            metric,
+            "all".into(),
+            1,
+            (Some(count as f64), 1),
+            Comparison::Le,
+            0.0,
+            clip_gate,
+        ));
+    }
 
-    let mut classes: Vec<String> = t.self_min_atten_db.keys().cloned().collect();
+    if cfg.loudness_normalize {
+        out.push(check(
+            "loudness_normalization_abs_db",
+            "all".into(),
+            1,
+            (
+                attribution.normalization_db.map(f64::abs),
+                usize::from(attribution.normalization_db.is_some()),
+            ),
+            Comparison::Le,
+            t.max_abs_normalization_db.unwrap_or(0.0),
+            t.max_abs_normalization_db
+                .map_or(Gate::Logged, |_| Gate::Gated { needs_data: true }),
+        ));
+    }
+
+    // Class names are case-insensitive (event classes are lowercased on ingest).
+    let thresholds: BTreeMap<String, f64> = t
+        .self_min_atten_db
+        .iter()
+        .map(|(k, v)| (k.to_lowercase(), *v))
+        .collect();
+    let mut classes: Vec<String> = thresholds.keys().cloned().collect();
     for e in self_events {
         if !classes.contains(&e.class) {
             classes.push(e.class.clone());
@@ -904,15 +1099,16 @@ fn build_checks(
     }
     for class in classes {
         let ev: Vec<_> = self_events.iter().filter(|e| e.class == class).collect();
-        let threshold = t.self_min_atten_db.get(&class).copied();
+        let threshold = thresholds.get(&class).copied();
+        // A class with a target must be present: its absence is a failed run, not a pass.
         out.push(check(
             "self_atten_db",
             class,
             ev.len(),
-            median(ev.iter().map(|e| e.atten_db)),
+            aggregate(ev.iter().map(|e| e.atten_db)),
             Comparison::Ge,
             threshold.unwrap_or(0.0),
-            threshold.is_some(),
+            threshold.map_or(Gate::Logged, |_| Gate::Gated { needs_data: true }),
         ));
     }
 
@@ -933,14 +1129,21 @@ fn build_checks(
             .iter()
             .filter(|e| e.regime == Regime::Overlap && e.stratum == key)
             .collect();
+        let gate = if t.known_limit_strata.contains(&key) {
+            Gate::Logged
+        } else {
+            Gate::Gated {
+                needs_data: cfg.require_full_coverage,
+            }
+        };
         out.push(check(
             "overlap_dser_db",
             key.label(),
             ev.len(),
-            median(ev.iter().map(|e| e.dser_db)),
+            aggregate(ev.iter().map(|e| e.dser_db)),
             Comparison::Gt,
             t.overlap_min_dser_db,
-            true,
+            gate,
         ));
     }
 
@@ -955,15 +1158,18 @@ fn build_checks(
         );
     }
 
-    if let Some(v) = voip {
+    // A STOI target with no VoIP stem is a missing required input, not a skip.
+    if voip.is_some() || t.voip_min_stoi_delta.is_some() {
+        let delta = voip.and_then(|v| v.stoi_delta);
         out.push(check(
             "voip_stoi_delta",
             "all".into(),
-            1,
-            v.stoi_delta,
+            usize::from(voip.is_some()),
+            (delta, usize::from(delta.is_some())),
             Comparison::Ge,
             t.voip_min_stoi_delta.unwrap_or(0.0),
-            t.voip_min_stoi_delta.is_some(),
+            t.voip_min_stoi_delta
+                .map_or(Gate::Logged, |_| Gate::Gated { needs_data: true }),
         ));
     }
     out
@@ -977,7 +1183,64 @@ mod tests {
     fn median_ignores_missing_and_averages_even_counts() {
         assert_eq!(median([Some(3.0), None, Some(1.0), Some(2.0)]), Some(2.0));
         assert_eq!(median([Some(4.0), Some(1.0)]), Some(2.5));
-        assert_eq!(median([None, Some(f64::NAN)]), None);
+        assert_eq!(median([None, None]), None);
+        // NaN poisons the median (fails every comparison) instead of being dropped.
+        assert!(median([None, Some(f64::NAN), Some(1.0)]).unwrap().is_nan());
+        // Infinite values are aggregated, not filtered out.
+        assert_eq!(
+            aggregate([Some(f64::INFINITY), Some(1.0), None, Some(f64::INFINITY)]),
+            (Some(f64::INFINITY), 3)
+        );
+    }
+
+    #[test]
+    fn muted_events_read_floor_gain_not_undefined() {
+        assert_eq!(ratio_db(0.0, 1.0), Some(FLOOR_DB));
+        assert_eq!(ratio_db(1e-30, 1.0), Some(FLOOR_DB));
+        assert_eq!(ratio_db(1.0, 0.0), None);
+        assert!(ratio_db(f64::NAN, 1.0).unwrap().is_nan());
+        assert!((ratio_db(0.25, 1.0).unwrap() + 6.0206).abs() < 1e-4);
+        // A muted event among audible ones is counted and dominates as it should.
+        let (v, n) = aggregate([ratio_db(0.0, 1.0).map(|g| -g)]);
+        assert_eq!((v, n), (Some(120.0), 1));
+    }
+
+    #[test]
+    fn distance_and_azimuth_ties_break_upward() {
+        let cfg = ScoreConfig::default();
+        assert_eq!(cfg.stratum(0.0, 10.0).distance_m, 15.0);
+        assert_eq!(cfg.stratum(0.0, 20.0).distance_m, 25.0);
+        assert_eq!(cfg.stratum(22.5, 5.0).azimuth_deg, 45.0);
+        assert_eq!(cfg.stratum(0.0, 9.999).distance_m, 5.0);
+    }
+
+    #[test]
+    fn dild_and_ditd_are_processed_minus_baseline() {
+        // Baseline: centred noise. Processed: left +3 dB and right delayed 2 samples.
+        let n = 4_800;
+        let x: Vec<f64> = (0..n)
+            .map(|i| ((i * 7919 % 1000) as f64 / 500.0) - 1.0)
+            .collect();
+        let base = Stereo {
+            left: x.clone(),
+            right: x.clone(),
+        };
+        let k = 10f64.powf(3.0 / 20.0);
+        let mut right = vec![0.0; 2];
+        right.extend_from_slice(&x[..n - 2]);
+        let proc_ = Stereo {
+            left: x.iter().map(|v| v * k).collect(),
+            right,
+        };
+        let c = cues(&proc_, &base, 0..n, &ItdConfig::default());
+        let dild = c.dild_db.unwrap();
+        let ditd = c.ditd_us.unwrap();
+        assert!(dild > 2.9 && dild < 3.1, "{dild}");
+        let want = 2.0 / SAMPLE_RATE as f64 * 1e6;
+        assert!((ditd - want).abs() < 1.0, "{ditd}");
+        // Swapping operands flips both signs.
+        let r = cues(&base, &proc_, 0..n, &ItdConfig::default());
+        assert!(r.dild_db.unwrap() < -2.9 && r.ditd_us.unwrap() < -want + 1.0);
     }
 
     #[test]
@@ -993,15 +1256,32 @@ mod tests {
     }
 
     #[test]
-    fn checks_respect_gating_and_comparisons() {
-        let c = check("m", "s".into(), 1, Some(1.0), Comparison::Le, 1.0, true);
-        assert_eq!(c.status, Status::Pass);
-        let c = check("m", "s".into(), 1, Some(0.0), Comparison::Gt, 0.0, true);
-        assert_eq!(c.status, Status::Fail);
-        let c = check("m", "s".into(), 1, Some(9.0), Comparison::Le, 1.0, false);
-        assert_eq!(c.status, Status::Logged);
-        let c = check("m", "s".into(), 0, None, Comparison::Le, 1.0, true);
-        assert_eq!(c.status, Status::NoData);
+    fn checks_respect_gating_comparisons_and_coverage() {
+        let g = |needs_data| Gate::Gated { needs_data };
+        let c = |events, agg, cmp, gate| check("m", "s".into(), events, agg, cmp, 1.0, gate);
+        let r = c(1, (Some(1.0), 1), Comparison::Le, g(true));
+        assert_eq!((r.status, r.fails_run), (Status::Pass, false));
+        let r = c(1, (Some(1.0), 1), Comparison::Gt, g(true));
+        assert_eq!((r.status, r.fails_run), (Status::Fail, true));
+        let r = c(1, (Some(f64::NAN), 1), Comparison::Le, g(false));
+        assert_eq!((r.status, r.fails_run), (Status::Fail, true));
+        let r = c(1, (Some(9.0), 1), Comparison::Le, Gate::Logged);
+        assert_eq!((r.status, r.fails_run), (Status::Logged, false));
+        // no_data: fails only when gated and data is required; logged never fails.
+        let r = c(0, (None, 0), Comparison::Le, g(true));
+        assert_eq!((r.status, r.fails_run), (Status::NoData, true));
+        let r = c(0, (None, 0), Comparison::Le, g(false));
+        assert_eq!((r.status, r.fails_run), (Status::NoData, false));
+        let r = c(0, (None, 0), Comparison::Le, Gate::Logged);
+        assert_eq!((r.status, r.fails_run), (Status::NoData, false));
+        // unmeasurable: events exist, metric undefined for all of them.
+        let r = c(3, (None, 0), Comparison::Le, g(false));
+        assert_eq!(
+            (r.status, r.fails_run, r.events, r.n),
+            (Status::Unmeasurable, true, 3, 0)
+        );
+        let r = c(3, (None, 0), Comparison::Le, Gate::Logged);
+        assert_eq!((r.status, r.fails_run), (Status::Unmeasurable, false));
     }
 
     #[test]
@@ -1014,5 +1294,14 @@ mod tests {
         assert_eq!(cfg.thresholds.enemy_isolated_max_loss_db, 2.0);
         assert_eq!(cfg.thresholds.self_min_atten_db["gunshot"], 10.0);
         assert!(toml::from_str::<ScoreConfig>("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn defaults_gate_unnormalized_against_the_reference_chain() {
+        // Normalisation is opt-in: by default the gates see raw reference-relative numbers.
+        let cfg = ScoreConfig::default();
+        assert_eq!(cfg.baseline, Baseline::Reference);
+        assert!(!cfg.loudness_normalize);
+        assert!(cfg.fail_on_clipping && cfg.require_full_coverage);
     }
 }

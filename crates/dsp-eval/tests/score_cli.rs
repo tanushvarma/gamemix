@@ -154,15 +154,20 @@ fn held_out_guard_refuses_without_ack_and_logs_with_it() {
     assert!(!out.exists());
 
     for reason in ["release gate v0.1", "re-run after fix"] {
-        let ok = dsp_eval(&[
-            "score",
-            "--manifest",
-            m,
-            "--out",
-            o,
-            "--held-out-ack",
-            reason,
-        ]);
+        // Run from an unrelated CWD: the logged SHA is the build's, not the CWD's.
+        let ok = Command::new(env!("CARGO_BIN_EXE_dsp-eval"))
+            .current_dir(std::env::temp_dir())
+            .args([
+                "score",
+                "--manifest",
+                m,
+                "--out",
+                o,
+                "--held-out-ack",
+                reason,
+            ])
+            .output()
+            .unwrap();
         assert_eq!(
             ok.status.code(),
             Some(2),
@@ -171,25 +176,34 @@ fn held_out_guard_refuses_without_ack_and_logs_with_it() {
         );
     }
     assert!(out.exists());
-    let text = std::fs::read_to_string(&log).unwrap();
-    let lines: Vec<serde_json::Value> = text
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 2, "appended, not overwritten");
+    let lines = read_log(&log);
+    assert_eq!(lines.len(), 4, "intent + result per run, appended");
+    let phases: Vec<_> = lines.iter().map(|l| l["phase"].as_str().unwrap()).collect();
+    assert_eq!(phases, ["intent", "result", "intent", "result"]);
     assert_eq!(lines[0]["reason"], "release gate v0.1");
-    assert_eq!(lines[1]["reason"], "re-run after fix");
+    assert_eq!(lines[2]["reason"], "re-run after fix");
+    assert_eq!(lines[0]["run_id"], lines[1]["run_id"]);
+    assert_ne!(lines[0]["run_id"], lines[2]["run_id"]);
+    assert!(lines[0].get("outcome").is_none());
+    let manifest_sha = dsp_eval::manifest::sha256_hex(&std::fs::read(&manifest).unwrap());
+    let self_sha = dsp_eval::manifest::sha256_hex(&std::fs::read(dir.0.join("self.wav")).unwrap());
     for l in &lines {
         assert_eq!(l["split"], "held_out");
-        assert_eq!(l["outcome"], "fail");
         assert!(l["chain"].as_str().unwrap().contains("gain:-6"));
         let ts = l["timestamp"].as_str().unwrap();
         assert!(ts.len() == 20 && ts.ends_with('Z'), "{ts}");
-        let sha = l["git_sha"].as_str().unwrap();
-        assert!(sha == "unknown" || sha.len() >= 40, "{sha}");
+        assert_eq!(l["git_sha"], dsp_eval::manifest::BUILD_GIT_SHA);
+        assert_eq!(l["manifest_sha256"], manifest_sha.as_str());
+        assert_eq!(l["thresholds_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(l["score_config_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(l["stems"][0]["name"], "self");
+        assert_eq!(l["stems"][0]["sha256"], self_sha.as_str());
+        assert_eq!(l["stems"].as_array().unwrap().len(), 2);
     }
+    assert_eq!(lines[1]["outcome"], "fail");
+    assert_eq!(lines[3]["outcome"], "fail");
 
-    // An explicit --eval-log path is honoured.
+    // --eval-log adds a second copy; the canonical log is still appended.
     let custom = dir.0.join("custom.jsonl");
     dsp_eval(&[
         "score",
@@ -202,5 +216,93 @@ fn held_out_guard_refuses_without_ack_and_logs_with_it() {
         "--eval-log",
         custom.to_str().unwrap(),
     ]);
-    assert_eq!(std::fs::read_to_string(&custom).unwrap().lines().count(), 1);
+    assert_eq!(read_log(&custom).len(), 2);
+    assert_eq!(read_log(&log).len(), 6);
+    // Pointing --eval-log at the canonical log does not double-log.
+    dsp_eval(&[
+        "score",
+        "--manifest",
+        m,
+        "--out",
+        o,
+        "--held-out-ack",
+        "y",
+        "--eval-log",
+        log.to_str().unwrap(),
+    ]);
+    assert_eq!(read_log(&log).len(), 8);
+}
+
+fn read_log(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn intent_is_logged_before_scoring_and_report() {
+    let dir = TempDir::new("intent");
+    let manifest = setup(&dir.0, "held_out");
+    let m = manifest.to_str().unwrap();
+    let out = dir.0.join("report.json");
+    let o = out.to_str().unwrap();
+    let log = dir.0.join("evaluation-log.jsonl");
+
+    // Unwritable canonical log: refused before scoring, no report.
+    std::fs::create_dir(&log).unwrap();
+    let r = dsp_eval(&["score", "--manifest", m, "--out", o, "--held-out-ack", "a"]);
+    assert_eq!(r.status.code(), Some(1));
+    assert!(!out.exists(), "report written without an intent line");
+    std::fs::remove_dir(&log).unwrap();
+
+    // Scoring error after the intent line: both lines present, result records the error.
+    std::fs::write(dir.0.join("enemy.wav"), b"not a wav").unwrap();
+    let r = dsp_eval(&["score", "--manifest", m, "--out", o, "--held-out-ack", "b"]);
+    assert_eq!(r.status.code(), Some(1));
+    assert!(!out.exists());
+    let lines = read_log(&log);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["phase"], "intent");
+    assert_eq!(lines[1]["phase"], "result");
+    assert!(lines[1]["outcome"].as_str().unwrap().starts_with("error:"));
+}
+
+#[test]
+fn dev_manifest_under_held_out_marker_is_refused() {
+    let dir = TempDir::new("marker");
+    let data = dir.0.join("frozen");
+    std::fs::create_dir_all(&data).unwrap();
+    let manifest = setup(&data, "dev");
+    std::fs::write(data.join("HELD_OUT"), b"").unwrap();
+    let out = data.join("report.json");
+    let r = dsp_eval(&[
+        "score",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(r.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(err.contains("HELD_OUT"), "{err}");
+    assert!(!out.exists());
+    // Declared honestly, the same data scores with an ack.
+    let manifest = setup(&data, "held_out");
+    let r = dsp_eval(&[
+        "score",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--held-out-ack",
+        "ok",
+    ]);
+    assert_eq!(
+        r.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
 }

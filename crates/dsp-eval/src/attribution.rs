@@ -104,6 +104,11 @@ pub trait ChainFactory {
     fn describe(&self) -> String {
         "custom".to_owned()
     }
+
+    /// Called before each processing block with the block's first sample index (padded
+    /// input time). Lets a factory automate control changes mid-run, e.g. toggle bypass; the
+    /// crossfade is captured by the bypass trace and replayed exactly. Default: nothing.
+    fn before_block(&self, _variant: ChainVariant, _chain: &mut Chain, _start_sample: usize) {}
 }
 
 impl<F: Fn(ChainVariant) -> Chain> ChainFactory for F {
@@ -142,13 +147,37 @@ pub struct ChainRun {
     pub mix_out: Stereo,
     /// Attributed output of each stem, latency-aligned, in input order.
     pub stems: Vec<Stereo>,
-    /// `10 log10(sum (mix_out - sum stems)^2 / sum mix_out^2)`; `-inf` when exact or silent.
-    /// Large values mean the chain is not the linear operator its stages claim.
+    /// `10 log10(sum (mix_out - sum stems)^2 / sum mix_out^2)`; see [`residual_db`].
+    /// `-inf` only when the attributed stems sum to the output exactly; `+inf` when there is
+    /// a residual but the output is silent; `NaN` when any output or attributed sample is
+    /// non-finite. Anything but a finite value at or below the configured limit (or `-inf`)
+    /// means the chain is not the linear operator its stages claim.
     pub residual_db: f64,
-    /// Output samples (either channel) at or above the clip level.
+    /// Output samples (either channel) that are NaN or infinite.
+    pub output_non_finite: usize,
+    /// Output samples (either channel) at or above the clip level, or non-finite.
     pub output_clipped: Vec<usize>,
-    /// Input mix samples (either channel) at or above the clip level.
+    /// Input mix samples (either channel) at or above the clip level, or non-finite.
     pub input_clipped: Vec<usize>,
+}
+
+/// Attribution residual in dB re the output energy (see [`ChainRun::residual_db`]).
+pub fn residual_db(mix_out: &Stereo, attributed_sum: &Stereo) -> f64 {
+    let out = mix_out.left.iter().chain(&mix_out.right);
+    let sum = attributed_sum.left.iter().chain(&attributed_sum.right);
+    let (mut res, mut total) = (0.0f64, 0.0f64);
+    for (&a, &b) in out.zip(sum) {
+        if !(a.is_finite() && b.is_finite()) {
+            return f64::NAN;
+        }
+        res += (a - b) * (a - b);
+        total += a * a;
+    }
+    match (res == 0.0, total == 0.0) {
+        (true, _) => f64::NEG_INFINITY,
+        (false, true) => f64::INFINITY,
+        (false, false) => 10.0 * (res / total).log10(),
+    }
 }
 
 fn delay(x: &mut [f64], n: usize) {
@@ -166,7 +195,8 @@ fn delay(x: &mut [f64], n: usize) {
 
 fn clipped(x: &Stereo, level: f64) -> Vec<usize> {
     (0..x.len())
-        .filter(|&i| x.left[i].abs() >= level || x.right[i].abs() >= level)
+        // `!(|x| < level)` also catches NaN and infinities.
+        .filter(|&i| !(x.left[i].abs() < level && x.right[i].abs() < level))
         .collect()
 }
 
@@ -206,13 +236,14 @@ pub fn run_attributed(
     let mut r: Vec<f32> = mix_in.right.iter().map(|&v| v as f32).collect();
     l.resize(padded, 0.0);
     r.resize(padded, 0.0);
-    for (bl, br) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)) {
+    for (k, (bl, br)) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)).enumerate() {
+        factory.before_block(variant, &mut chain, k * BLOCK);
         chain.process(bl, br);
     }
     let mix_out = Stereo::from_f32(&l[latency..], &r[latency..]);
 
     // Validate traces once (also rejects Opaque stages) before replaying.
-    chain.mix_gain_trace()?;
+    chain.validate_traces()?;
     let fade = chain
         .bypass_trace()
         .ok_or(dsp_core::TraceError::NotEnabled)?
@@ -233,7 +264,7 @@ pub fn run_attributed(
                     }
                 }
                 LinearModel::Filter(filter) => filter.apply(&mut wet),
-                LinearModel::Opaque => unreachable!("rejected by mix_gain_trace"),
+                LinearModel::Opaque => unreachable!("rejected by validate_traces"),
             }
         }
         delay(&mut dry, latency);
@@ -262,21 +293,10 @@ pub fn run_attributed(
     for s in &attributed {
         sum.add(s);
     }
-    let mut res = 0.0;
-    for (a, b) in mix_out
-        .left
-        .iter()
-        .chain(&mix_out.right)
-        .zip(sum.left.iter().chain(&sum.right))
-    {
-        res += (a - b) * (a - b);
-    }
-    let total = mix_out.energy(0..len);
-    let residual_db = if res == 0.0 || total == 0.0 {
-        f64::NEG_INFINITY
-    } else {
-        10.0 * (res / total).log10()
-    };
+    let residual_db = residual_db(&mix_out, &sum);
+    let output_non_finite = (0..len)
+        .filter(|&i| !(mix_out.left[i].is_finite() && mix_out.right[i].is_finite()))
+        .count();
 
     Ok(ChainRun {
         latency_samples: latency,
@@ -285,6 +305,7 @@ pub fn run_attributed(
         mix_out,
         stems: attributed,
         residual_db,
+        output_non_finite,
     })
 }
 
@@ -299,5 +320,39 @@ mod tests {
         assert_eq!(x, vec![0.0, 1.0, 2.0, 3.0]);
         delay(&mut x, 9);
         assert_eq!(x, vec![0.0; 4]);
+    }
+
+    fn st(v: &[f64]) -> Stereo {
+        Stereo {
+            left: v.to_vec(),
+            right: v.to_vec(),
+        }
+    }
+
+    #[test]
+    fn residual_distinguishes_exact_silent_and_non_finite() {
+        assert_eq!(
+            residual_db(&st(&[1.0, 2.0]), &st(&[1.0, 2.0])),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            residual_db(&st(&[0.0, 0.0]), &st(&[0.0, 0.0])),
+            f64::NEG_INFINITY
+        );
+        // Output silent but the stems claim energy: maximally wrong, not exact.
+        assert_eq!(
+            residual_db(&st(&[0.0, 0.0]), &st(&[0.5, 0.0])),
+            f64::INFINITY
+        );
+        assert!(residual_db(&st(&[f64::NAN, 0.0]), &st(&[0.0, 0.0])).is_nan());
+        assert!(residual_db(&st(&[1.0, 0.0]), &st(&[f64::INFINITY, 0.0])).is_nan());
+        let r = residual_db(&st(&[1.0, 0.0]), &st(&[0.9, 0.0]));
+        assert!((r - 20.0 * 0.1f64.log10()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn non_finite_samples_count_as_clipped() {
+        let x = st(&[0.5, f64::NAN, f64::NEG_INFINITY, 1.0, -0.99]);
+        assert_eq!(clipped(&x, 1.0), vec![1, 2, 3]);
     }
 }

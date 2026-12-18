@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use dsp_core::{AudioStage, GainTrace, LinearModel};
+use dsp_core::{AudioStage, FixedFilter, GainTrace, LinearModel};
 use dsp_eval::attribution::Stereo;
 use dsp_eval::score::{EventLabel, Stem, StemRole};
 use dsp_eval::SAMPLE_RATE;
@@ -149,6 +149,8 @@ pub struct StandInDucker {
     k: usize,
     depth: f32,
     threshold: f32,
+    // Extra samples the duck is held after the window clears (release tail).
+    hold: usize,
     // Inputs since the last one above threshold (window max > threshold iff <= 2k).
     since_loud: usize,
     dl: Delay,
@@ -161,10 +163,19 @@ impl StandInDucker {
             k: lookahead,
             depth: 10f32.powf(depth_db / 20.0),
             threshold,
+            hold: 0,
             since_loud: usize::MAX,
             dl: Delay::new(lookahead),
             trace: None,
         }
+    }
+}
+
+impl StandInDucker {
+    /// Hold the duck `hold` samples longer after each trigger (a slow release).
+    pub fn with_hold(mut self, hold: usize) -> Self {
+        self.hold = hold;
+        self
     }
 }
 
@@ -182,7 +193,7 @@ impl AudioStage for StandInDucker {
             } else {
                 self.since_loud.saturating_add(1)
             };
-            duck.push(self.since_loud <= 2 * self.k);
+            duck.push(self.since_loud <= 2 * self.k + self.hold);
         }
         self.dl.process(left, right);
         for ((l, r), d) in left.iter_mut().zip(right.iter_mut()).zip(duck) {
@@ -216,6 +227,172 @@ impl AudioStage for StandInDucker {
 
     fn enable_gain_trace(&mut self, capacity: usize) {
         self.trace = Some(GainTrace::with_capacity(capacity));
+    }
+}
+
+/// Gain-traced stage applying `gain` (linear) to input samples in `windows` (half-open
+/// sample ranges), 1 elsewhere. Zero latency. With `lie`, it records 1.0 everywhere while
+/// still applying the gain (a stage whose claimed model is wrong). With `nan_at`, it writes
+/// NaN to that input sample on both channels.
+#[derive(Debug)]
+pub struct TimedGain {
+    pub windows: Vec<std::ops::Range<usize>>,
+    pub gain: f32,
+    pub lie: bool,
+    pub nan_at: Option<usize>,
+    pos: usize,
+    trace: Option<GainTrace>,
+}
+
+impl TimedGain {
+    pub fn new(windows: Vec<std::ops::Range<usize>>, gain: f32) -> Self {
+        Self {
+            windows,
+            gain,
+            lie: false,
+            nan_at: None,
+            pos: 0,
+            trace: None,
+        }
+    }
+
+    /// Windows of `events` (seconds) as sample ranges.
+    pub fn for_events(events: &[EventLabel], gain_db: f32) -> Self {
+        let w = events
+            .iter()
+            .map(|e| (e.start_s * SR).round() as usize..(e.end_s * SR).round() as usize)
+            .collect();
+        Self::new(w, 10f32.powf(gain_db / 20.0))
+    }
+}
+
+impl AudioStage for TimedGain {
+    fn prepare(&mut self, _sample_rate: u32, _max_block: usize) {
+        self.reset();
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let inside = self.windows.iter().any(|w| w.contains(&self.pos));
+            let g = if inside { self.gain } else { 1.0 };
+            *l *= g;
+            *r *= g;
+            if self.nan_at == Some(self.pos) {
+                *l = f32::NAN;
+                *r = f32::NAN;
+            }
+            if let Some(t) = self.trace.as_mut() {
+                t.record(if self.lie { 1.0 } else { g });
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    fn gain_trace(&self) -> Option<&GainTrace> {
+        self.trace.as_ref()
+    }
+
+    fn clear_gain_trace(&mut self) {
+        if let Some(t) = self.trace.as_mut() {
+            t.clear();
+        }
+    }
+
+    fn enable_gain_trace(&mut self, capacity: usize) {
+        self.trace = Some(GainTrace::with_capacity(capacity));
+    }
+}
+
+/// Stage claiming to be a pure delay of `claimed` samples while passing audio through
+/// unchanged (a lying model).
+#[derive(Debug)]
+pub struct LyingDelay {
+    pub claimed: usize,
+}
+
+impl AudioStage for LyingDelay {
+    fn prepare(&mut self, _sample_rate: u32, _max_block: usize) {}
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+    fn latency_samples(&self) -> usize {
+        self.claimed
+    }
+    fn reset(&mut self) {}
+    fn linear_model(&self) -> LinearModel<'_> {
+        LinearModel::Delay
+    }
+}
+
+/// Realtime-style fixed filter stage (f32 audio, f64 state, persistent across blocks) that
+/// reports its [`FixedFilter`] as [`LinearModel::Filter`]. Zero latency.
+#[derive(Debug)]
+pub struct FilterStage {
+    filter: FixedFilter,
+    // FIR: input history per channel (most recent first). Biquads: [x1, x2, y1, y2] per
+    // section per channel.
+    hist: [Vec<f64>; 2],
+}
+
+impl FilterStage {
+    pub fn new(filter: FixedFilter) -> Self {
+        let mut s = Self {
+            filter,
+            hist: [Vec::new(), Vec::new()],
+        };
+        s.reset();
+        s
+    }
+}
+
+impl AudioStage for FilterStage {
+    fn prepare(&mut self, _sample_rate: u32, _max_block: usize) {
+        self.reset();
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (c, x) in [left, right].into_iter().enumerate() {
+            let h = &mut self.hist[c];
+            for v in x.iter_mut() {
+                let x0 = f64::from(*v);
+                let y = match &self.filter {
+                    FixedFilter::Fir(taps) => {
+                        h.rotate_right(1);
+                        h[0] = x0;
+                        taps.iter().zip(h.iter()).map(|(a, b)| a * b).sum()
+                    }
+                    FixedFilter::Biquads(secs) => {
+                        let mut u = x0;
+                        for (s, st) in secs.iter().zip(h.chunks_mut(4)) {
+                            let y0 = s.b0 * u + s.b1 * st[0] + s.b2 * st[1]
+                                - s.a1 * st[2]
+                                - s.a2 * st[3];
+                            st[1] = st[0];
+                            st[0] = u;
+                            st[3] = st[2];
+                            st[2] = y0;
+                            u = y0;
+                        }
+                        u
+                    }
+                };
+                *v = y as f32;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        let n = match &self.filter {
+            FixedFilter::Fir(t) => t.len().max(1),
+            FixedFilter::Biquads(s) => 4 * s.len(),
+        };
+        self.hist = [vec![0.0; n], vec![0.0; n]];
+    }
+
+    fn linear_model(&self) -> LinearModel<'_> {
+        LinearModel::Filter(&self.filter)
     }
 }
 

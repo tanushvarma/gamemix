@@ -86,11 +86,7 @@ fn main() -> ExitCode {
                     {
                         eprintln!("warning: {w}");
                     }
-                    let failed = report
-                        .checks
-                        .iter()
-                        .filter(|c| c.status == dsp_eval::score::Status::Fail)
-                        .count();
+                    let failed = report.checks.iter().filter(|c| c.fails_run).count();
                     println!("pass={}", report.pass);
                     println!("checks={} failed={failed}", report.checks.len());
                     println!("report={}", output.display());

@@ -6,8 +6,11 @@ use rustfft::FftPlanner;
 use serde::{Deserialize, Serialize};
 
 /// Interaural level difference `10 log10(E_L / E_R)` in dB (positive = louder on the left).
-/// `None` if either channel is silent.
+/// `None` if either channel is silent or holds a non-finite sample.
 pub fn ild_db(left: &[f64], right: &[f64]) -> Option<f64> {
+    if !all_finite(left) || !all_finite(right) {
+        return None;
+    }
     let el: f64 = left.iter().map(|v| v * v).sum();
     let er: f64 = right.iter().map(|v| v * v).sum();
     (el > 0.0 && er > 0.0).then(|| 10.0 * (el / er).log10())
@@ -41,7 +44,10 @@ impl Default for ItdConfig {
 }
 
 /// Interaural time difference in microseconds: positive when the right channel lags the left
-/// (source on the left). `None` if the band holds no energy in either channel.
+/// (source on the left). `None` if the band holds no energy in either channel, if either
+/// channel holds a non-finite sample, or if the correlation peak sits on the edge of the
+/// `+-max_itd_us` search range (the true peak may lie outside it, so any value would be
+/// biased toward the edge).
 ///
 /// Method: both channels are Tukey-tapered ([`ItdConfig::taper`]); linear (zero-padded) cross-spectrum `conj(L) R`, PHAT-weighted (unit magnitude)
 /// and restricted to `[band_lo_hz, band_hi_hz]`; integer-lag peak from its inverse FFT within
@@ -51,7 +57,7 @@ impl Default for ItdConfig {
 /// parabolic approximation.
 pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) -> Option<f64> {
     let n = left.len().min(right.len());
-    if n < 2 {
+    if n < 2 || !all_finite(&left[..n]) || !all_finite(&right[..n]) {
         return None;
     }
     let nfft = (2 * n).next_power_of_two();
@@ -82,8 +88,10 @@ pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) ->
     if peak_mag <= 0.0 {
         return None;
     }
-    // PHAT: unit magnitude; bins with negligible energy are dropped instead of amplified.
-    let floor = peak_mag * 1e-12;
+    // PHAT: unit magnitude. Bins more than 120 dB (magnitude 1e-6) below the strongest band
+    // bin carry only rounding noise and leakage; whitening would amplify them to full weight,
+    // so they are dropped instead.
+    let floor = peak_mag * PHAT_FLOOR;
     let phat: Vec<(usize, Complex64)> = cross
         .iter()
         .enumerate()
@@ -112,6 +120,10 @@ pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) ->
         if lag_at(lag) > lag_at(best) {
             best = lag;
         }
+    }
+
+    if best.unsigned_abs() == max_lag {
+        return None;
     }
 
     // Continuous refinement on the exact band-limited correlation.
@@ -146,6 +158,13 @@ pub fn itd_us(left: &[f64], right: &[f64], sample_rate: u32, cfg: &ItdConfig) ->
         }
     }
     Some(0.5 * (a + b) / sr * 1e6)
+}
+
+/// Relative magnitude below which PHAT bins are dropped (see [`itd_us`]).
+const PHAT_FLOOR: f64 = 1e-6;
+
+fn all_finite(x: &[f64]) -> bool {
+    x.iter().all(|v| v.is_finite())
 }
 
 /// Tukey window of length `n` with tapered fraction `alpha` (clamped to `[0, 1]`).
@@ -190,5 +209,38 @@ mod tests {
             itd_us(&[0.0; 100], &[0.0; 100], 48_000, &ItdConfig::default()),
             None
         );
+    }
+
+    #[test]
+    fn non_finite_input_and_edge_peaks_give_none() {
+        let x: Vec<f64> = (0..4_800)
+            .map(|i| ((i * 7919 % 1000) as f64 / 500.0) - 1.0)
+            .collect();
+        let cfg = ItdConfig::default();
+        let mut bad = x.clone();
+        bad[100] = f64::NAN;
+        assert_eq!(itd_us(&bad, &x, 48_000, &cfg), None);
+        bad[100] = f64::INFINITY;
+        assert_eq!(itd_us(&x, &bad, 48_000, &cfg), None);
+        assert_eq!(ild_db(&bad, &x), None);
+        // A 60-sample (1250 us) delay against a 200 us search range: the peak lands on the
+        // range edge, which must be reported as unmeasurable, not as ~200 us.
+        let mut r = vec![0.0; 60];
+        r.extend_from_slice(&x[..x.len() - 60]);
+        let narrow = ItdConfig {
+            max_itd_us: 200.0,
+            ..cfg
+        };
+        assert_eq!(itd_us(&x, &r, 48_000, &narrow), None);
+        assert!(itd_us(
+            &x,
+            &r,
+            48_000,
+            &ItdConfig {
+                max_itd_us: 2_000.0,
+                ..cfg
+            }
+        )
+        .is_some());
     }
 }

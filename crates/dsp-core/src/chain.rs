@@ -314,17 +314,10 @@ impl Chain {
         })
     }
 
-    /// Gain applied to the mix (plan R3): for every output sample `n` since the last trace
-    /// clear, `w[n] * prod_i g_i[n - D_i] + (1 - w[n])`, where `g_i` is stage `i`'s recorded
-    /// gain, `D_i` the latency of the stages after it and `w` the bypass crossfade wet weight.
-    ///
-    /// Output `n` is this gain times the input at `n - latency_samples()`. That is the exact
-    /// chain operator when every stage is a [`Delay`](crate::LinearModel::Delay) or
-    /// [`Gain`](crate::LinearModel::Gain). [`Filter`](crate::LinearModel::Filter) stages are
-    /// not part of the product (a filter does not commute with a time-varying gain); exact
-    /// attribution through filters replays [`stage_models`](Chain::stage_models) in order.
-    /// Allocates; not for the realtime thread.
-    pub fn mix_gain_trace(&self) -> Result<Vec<f64>, crate::TraceError> {
+    /// Check that every trace needed for attribution is present, complete and consistent and
+    /// that no stage is [`Opaque`](crate::LinearModel::Opaque). Fixed filters are accepted.
+    /// Allocation-free.
+    pub fn validate_traces(&self) -> Result<(), crate::TraceError> {
         use crate::{LinearModel, TraceError};
         let fade = self.fade_trace.as_ref().ok_or(TraceError::NotEnabled)?;
         if fade.dropped() > 0 {
@@ -334,10 +327,7 @@ impl Chain {
             });
         }
         let len = fade.samples().len();
-        let mut wet = vec![1.0f64; len];
-        let mut downstream: usize = self.stages.iter().map(|s| s.latency_samples()).sum();
         for (index, stage) in self.stages.iter().enumerate() {
-            downstream -= stage.latency_samples();
             match stage.linear_model() {
                 LinearModel::Delay | LinearModel::Filter(_) => {}
                 LinearModel::Opaque => return Err(TraceError::Opaque { index }),
@@ -348,17 +338,47 @@ impl Chain {
                             dropped: trace.dropped(),
                         });
                     }
-                    let g = trace.samples();
-                    if g.len() != len {
+                    if trace.samples().len() != len {
                         return Err(TraceError::LengthMismatch {
                             index,
-                            len: g.len(),
+                            len: trace.samples().len(),
                             expected: len,
                         });
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gain applied to the mix (plan R3): for every output sample `n` since the last trace
+    /// clear, `w[n] * prod_i g_i[n - D_i] + (1 - w[n])`, where `g_i` is stage `i`'s recorded
+    /// gain, `D_i` the latency of the stages after it and `w` the bypass crossfade wet weight.
+    ///
+    /// Output `n` is this gain times the input at `n - latency_samples()`. That is the exact
+    /// chain operator when every stage is a [`Delay`](crate::LinearModel::Delay) or
+    /// [`Gain`](crate::LinearModel::Gain). A [`Filter`](crate::LinearModel::Filter) stage does
+    /// not commute with a time-varying gain, so this returns
+    /// [`TraceError::Filter`](crate::TraceError::Filter) rather than a misleading product;
+    /// attribution through filters replays [`stage_models`](Chain::stage_models) in order.
+    /// Allocates; not for the realtime thread.
+    pub fn mix_gain_trace(&self) -> Result<Vec<f64>, crate::TraceError> {
+        use crate::{LinearModel, TraceError};
+        self.validate_traces()?;
+        let fade = self.fade_trace.as_ref().ok_or(TraceError::NotEnabled)?;
+        let len = fade.samples().len();
+        let mut wet = vec![1.0f64; len];
+        let mut downstream: usize = self.stages.iter().map(|s| s.latency_samples()).sum();
+        for (index, stage) in self.stages.iter().enumerate() {
+            downstream -= stage.latency_samples();
+            match stage.linear_model() {
+                LinearModel::Delay => {}
+                LinearModel::Filter(_) => return Err(TraceError::Filter { index }),
+                LinearModel::Opaque => return Err(TraceError::Opaque { index }),
+                LinearModel::Gain(trace) => {
                     // Output n saw this stage at its output time n - downstream; earlier
                     // outputs are downstream delay-line zeros, so their gain is irrelevant.
-                    for (w, &gi) in wet.iter_mut().skip(downstream).zip(g) {
+                    for (w, &gi) in wet.iter_mut().skip(downstream).zip(trace.samples()) {
                         *w *= gi as f64;
                     }
                 }

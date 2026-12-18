@@ -91,22 +91,37 @@ fn minus_6_db_gain_attenuates_every_stem_by_6_db() {
         .enemy_events
         .iter()
         .all(|e| e.loss_db.unwrap().abs() < EPS));
-    // Against the input, loudness normalisation treats it as a volume change: no loss,
-    // offset reported.
+    // Against the input with loudness normalisation: the offset is reported and the
+    // normalised (logged) values read ~0, but the gated raw values still show the 6 dB.
     let cfg = ScoreConfig {
         baseline: Baseline::Input,
+        loudness_normalize: true,
         ..ScoreConfig::default()
     };
     let r = score(&sc.stems, &factory, &cfg).unwrap();
-    assert!((r.attribution.normalization_db - 6.0).abs() <= 0.05);
-    assert!(r
-        .enemy_events
+    let n = r.attribution.normalization_db.unwrap();
+    assert!((n - 6.0).abs() <= 0.05, "{n}");
+    for e in &r.enemy_events {
+        assert!((e.loss_db.unwrap() - 6.0).abs() <= 0.05);
+        assert!(e.loss_normalized_db.unwrap().abs() < 0.05);
+    }
+    for e in &r.self_events {
+        assert!((e.atten_db.unwrap() - 6.0).abs() <= 0.05);
+        assert!(e.atten_normalized_db.unwrap().abs() < 0.05);
+    }
+    let c = r
+        .checks
         .iter()
-        .all(|e| e.loss_db.unwrap().abs() < 0.05));
-    assert!(r
-        .self_events
-        .iter()
-        .all(|e| e.atten_db.unwrap().abs() < 0.05));
+        .find(|c| c.metric == "loudness_normalization_abs_db")
+        .unwrap();
+    assert_eq!(c.status, Status::Logged);
+    assert!(
+        r.checks
+            .iter()
+            .filter(|c| c.metric == "enemy_isolated_loss_db" && c.status == Status::Fail)
+            .count()
+            > 0
+    );
 }
 
 #[test]
@@ -116,9 +131,9 @@ fn recovers_10_us_interaural_delay() {
         let x = lcg(n, seed);
         let r = fractional_delay(&x, 10e-6 * SR);
         let itd = itd_us(&x, &r, 48_000, &cfg).unwrap();
-        assert!((itd - 10.0).abs() <= 2.0, "n={n}: {itd} us");
+        assert!((itd - 10.0).abs() <= 0.5, "n={n}: {itd} us");
         let itd = itd_us(&r, &x, 48_000, &cfg).unwrap();
-        assert!((itd + 10.0).abs() <= 2.0, "swapped n={n}: {itd} us");
+        assert!((itd + 10.0).abs() <= 0.5, "swapped n={n}: {itd} us");
     }
 }
 
@@ -156,20 +171,17 @@ fn identity_chain_scores_zero_everywhere() {
 #[test]
 fn stand_in_ducker_attributes_duck_to_self_only() {
     let sc = scenario();
-    // Normalised: the lookahead spill just outside self windows shifts the level slightly.
-    let r = score(&sc.stems, &ducker_chain(0), &ScoreConfig::default()).unwrap();
-    assert!(
-        r.attribution.normalization_db.abs() < 0.1,
-        "{}",
-        r.attribution.normalization_db
-    );
-    assert!(r.pass);
-    // Raw against the reference chain: the known answers are exact.
+    // Normalised: the guard margin keeps the duck (and its lookahead spill) out of `N`.
     let cfg = ScoreConfig {
-        loudness_normalize: false,
+        loudness_normalize: true,
         ..ScoreConfig::default()
     };
     let r = score(&sc.stems, &ducker_chain(0), &cfg).unwrap();
+    let n = r.attribution.normalization_db.unwrap();
+    assert!(n.abs() < 1e-6, "{n}");
+    assert!(r.pass);
+    // Raw against the reference chain: the known answers are exact.
+    let r = score(&sc.stems, &ducker_chain(0), &ScoreConfig::default()).unwrap();
     assert_eq!(r.latency_samples, LOOKAHEAD);
     assert_exact(&r);
     let depth = -DUCK_DB as f64;
