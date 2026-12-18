@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dsp-core",
+    "crates/dsp-eval",
+    "crates/audio-win",
+    "crates/app-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/tanushvarma/gamemix"
+publish = false
+
+[workspace.dependencies]
+dsp-core = { path = "crates/dsp-core" }
+hound = "3.5"
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2"
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
