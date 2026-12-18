@@ -18,6 +18,7 @@ impl LinearSmoother {
     /// Create a smoother sitting at `value` with a ramp of one sample (instant) until
     /// [`set_ramp`](LinearSmoother::set_ramp) is called.
     pub fn new(value: f32) -> Self {
+        let value = flush_denormal(value);
         Self {
             current: value,
             target: value,
@@ -38,8 +39,12 @@ impl LinearSmoother {
         self.ramp_samples
     }
 
-    /// Start ramping towards `target` from the current value.
+    /// Start ramping towards `target` from the current value. Non-finite targets are ignored.
     pub fn set_target(&mut self, target: f32) {
+        if !target.is_finite() {
+            return;
+        }
+        let target = flush_denormal(target);
         if target == self.target {
             return;
         }
@@ -48,8 +53,12 @@ impl LinearSmoother {
         self.step = (target - self.current) / self.ramp_samples as f32;
     }
 
-    /// Jump to `value` immediately (no ramp).
+    /// Jump to `value` immediately (no ramp). Non-finite values are ignored.
     pub fn set_immediate(&mut self, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let value = flush_denormal(value);
         self.current = value;
         self.target = value;
         self.step = 0.0;
@@ -106,6 +115,32 @@ mod tests {
         assert_eq!(s.next(), 0.25);
         assert!(!s.is_smoothing());
         assert_eq!(s.next(), 0.25);
+    }
+
+    #[test]
+    fn ignores_non_finite_and_never_holds_subnormals() {
+        let mut s = LinearSmoother::new(0.5);
+        s.set_ramp(48_000, 1.0);
+        s.set_target(f32::NAN);
+        s.set_target(f32::INFINITY);
+        s.set_immediate(f32::NAN);
+        assert!(!s.is_smoothing());
+        assert_eq!(s.next(), 0.5);
+
+        let sub = f32::MIN_POSITIVE / 2.0;
+        assert_eq!(LinearSmoother::new(sub).current(), 0.0);
+        s.set_immediate(sub);
+        assert_eq!(s.current(), 0.0);
+        s.set_target(sub);
+        for _ in 0..48 {
+            assert!(!s.next().is_subnormal());
+        }
+        s.set_immediate(1.0);
+        s.set_target(sub);
+        for _ in 0..48 {
+            assert!(!s.next().is_subnormal());
+        }
+        assert_eq!(s.current(), 0.0);
     }
 
     #[test]

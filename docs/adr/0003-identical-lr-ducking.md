@@ -8,5 +8,5 @@ All gain stages in the chain, including the self-sound ducker, multiply the left
 
 ## Consequences
 
-- An enemy sound that overlaps a self transient is ducked along with it. Success is therefore judged in two regimes: isolated enemies must lose <= 1 dB with intact cues; in the overlap regime the self-to-enemy ratio (dSER) must improve.
+- An enemy sound that overlaps a self transient is ducked along with it. Success is therefore judged in two regimes: isolated enemies must lose <= 1 dB with intact cues; in the overlap regime dSER = enemy_gain_dB - self_gain_dB must be positive (self sounds turned down more than enemy sounds).
 - Duck depth is capped, with ~0.5 ms attack and 25-50 ms release, to limit how much overlapping enemy audio is lost.

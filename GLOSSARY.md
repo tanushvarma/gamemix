@@ -1,11 +1,11 @@
 # gamemix
 
-Realtime processing of a competitive FPS game's stereo output that turns down the player's own sounds while preserving enemy sounds and their direction cues.
+Realtime processing of a competitive FPS game's stereo output that turns down self sounds while preserving enemy sounds and their direction cues.
 
 ## Sounds
 
 **Self sounds**:
-Sounds produced by the player's own character (own gunshots, footsteps, reloads), rendered close and centred in the stereo image.
+Sounds produced by the player's character (its gunshots, footsteps, reloads), rendered close and centred in the stereo image.
 _Avoid_: own sounds, local sounds, player sounds
 
 **Enemy sounds**:
@@ -41,7 +41,7 @@ Scoring method that records the per-sample gain the chain applied to a mix and a
 _Avoid_: gain replay, oracle gain
 
 **dSER**:
-Change in self-to-enemy ratio caused by the chain, `enemy_gain_dB - self_gain_dB`; positive means enemies became relatively louder.
+Change in enemy-to-self level ratio caused by the chain, `dSER = enemy_gain_dB - self_gain_dB`; positive is an improvement (self sounds turned down more than enemy sounds).
 _Avoid_: delta SNR, SIR improvement
 
 **Isolated regime**:
@@ -53,7 +53,7 @@ Evaluation condition in which an enemy sound coincides with an active self sound
 _Avoid_: simultaneous regime, collision
 
 **Milestone 0**:
-The go/no-go latency measurement of each capture route on the target Windows 11 PC, done before any filter work.
+The go/no-go latency measurement of each capture route on the target Windows 11 PC; its result gates the latency budget and Phase 2. Mac-only DSP work may proceed before it (plan, "Order change").
 _Avoid_: latency test, M0 spike
 
 ## Data

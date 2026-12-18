@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,13 +31,13 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy -p dsp-core --all-targets --features gain-trace -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo test -p dsp-core --features gain-trace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p dsp-core --all-targets --features gain-trace -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p dsp-core --features gain-trace
 
   windows:
-    name: build (windows-latest)
+    name: build + test (windows-latest)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,5 +45,16 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+
+  msrv:
+    name: msrv (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets
+      - run: cargo check --locked -p dsp-core --all-targets --features gain-trace

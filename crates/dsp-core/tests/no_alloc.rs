@@ -76,6 +76,7 @@ fn chain_process_never_allocates() {
     let mut chain = Chain::new(vec![
         Box::new(Identity),
         Box::new(Delay::new(23)),
+        Box::new(AutoGain::new(500)),
         Box::new(gain),
     ]);
     chain.prepare(SR, MAX);
@@ -96,6 +97,8 @@ fn chain_process_never_allocates() {
             }
             pos = end;
         }
+        #[cfg(feature = "gain-trace")]
+        chain.clear_gain_trace();
         chain.reset();
     });
     assert_eq!(ops, 0, "process()/reset() performed {ops} heap operations");

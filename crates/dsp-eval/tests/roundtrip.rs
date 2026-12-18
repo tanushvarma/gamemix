@@ -90,6 +90,69 @@ fn gain_minus_6_applies_6_db_to_int16_input() {
     }
 }
 
+fn write_int(path: &Path, bits: u16, samples: &[i32]) {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: bits,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for &s in samples {
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn int_scaling_golden_values() {
+    let dir = Scratch::new("golden");
+    let cases: [(u16, i32); 2] = [(16, 1 << 15), (24, 1 << 23)];
+    for (bits, full) in cases {
+        let path = dir.path(&format!("{bits}.wav"));
+        // Interleaved L/R: L = [0.5, -1.0, 0.0], R = [-0.5, max, 1 lsb].
+        write_int(&path, bits, &[full / 2, -full / 2, -full, full - 1, 0, 1]);
+        let (l, r) = read_stereo_wav(&path).unwrap();
+        assert_eq!(l, vec![0.5, -1.0, 0.0], "{bits}-bit L");
+        assert_eq!(r[0], -0.5, "{bits}-bit R");
+        assert_eq!(
+            r[1],
+            ((full - 1) as f64 / full as f64) as f32,
+            "{bits}-bit R max"
+        );
+        assert_eq!(r[2], (1.0 / full as f64) as f32, "{bits}-bit R lsb");
+    }
+}
+
+/// 2-channel 16-bit WAV whose data chunk holds 7 samples (3.5 frames), built by hand.
+fn write_truncated(path: &Path) {
+    let data: Vec<u8> = (0..7i16).flat_map(|s| s.to_le_bytes()).collect();
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    b.extend_from_slice(&2u16.to_le_bytes()); // channels
+    b.extend_from_slice(&48_000u32.to_le_bytes());
+    b.extend_from_slice(&(48_000u32 * 4).to_le_bytes()); // byte rate
+    b.extend_from_slice(&4u16.to_le_bytes()); // block align
+    b.extend_from_slice(&16u16.to_le_bytes()); // bits
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    b.extend_from_slice(&data);
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn rejects_truncated_trailing_frame() {
+    let dir = Scratch::new("truncated");
+    write_truncated(&dir.path("in.wav"));
+    let spec: ChainSpec = "identity".parse().unwrap();
+    assert!(process_file(&dir.path("in.wav"), &dir.path("out.wav"), &spec).is_err());
+    assert!(!dir.path("out.wav").exists());
+}
+
 #[test]
 fn rejects_non_48k_stereo() {
     let dir = Scratch::new("reject");

@@ -16,7 +16,10 @@ mod stages;
 #[cfg(feature = "gain-trace")]
 mod trace;
 
-pub use chain::{Chain, DEFAULT_BYPASS_FADE_MS, MAX_BYPASS_FADE_MS, MIN_BYPASS_FADE_MS};
+pub use chain::{
+    lookahead_budget_samples, Chain, DEFAULT_BYPASS_FADE_MS, DSP_LOOKAHEAD_BUDGET_MS,
+    MAX_BYPASS_FADE_MS, MIN_BYPASS_FADE_MS,
+};
 pub use denormal::{flush_denormal, flush_denormals};
 pub use smoother::LinearSmoother;
 pub use stage::AudioStage;

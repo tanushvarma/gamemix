@@ -3,6 +3,11 @@
 /// Lifecycle: construct -> [`prepare`](AudioStage::prepare) -> any number of
 /// [`process`](AudioStage::process) / [`reset`](AudioStage::reset) calls. `prepare` may be
 /// called again (e.g. after a device change) and must leave the stage in the reset state.
+///
+/// Denormals: [`crate::Chain`] flushes subnormal samples only at its input and output. Each
+/// stage owns denormal handling of its internal state (IIR filter memories, envelope
+/// followers, smoothers): such state must never decay into the subnormal range, e.g. by
+/// passing it through [`crate::flush_denormal`] once per sample or per block.
 pub trait AudioStage: Send {
     /// Allocate all buffers and derive sample-rate dependent coefficients.
     ///

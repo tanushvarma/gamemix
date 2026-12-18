@@ -37,6 +37,9 @@ fn main() -> ExitCode {
             chain,
         } => match process_file(&input, &output, &chain) {
             Ok(report) => {
+                if let Some(warning) = report.latency_warning() {
+                    eprintln!("warning: {warning}");
+                }
                 println!("frames={}", report.frames);
                 println!("latency_samples={}", report.latency_samples);
                 ExitCode::SUCCESS

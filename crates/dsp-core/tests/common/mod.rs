@@ -130,3 +130,65 @@ pub fn run_blocks<S: AudioStage + ?Sized>(
     }
     (l, r)
 }
+
+/// Gain that retargets itself every `period` samples between 1.0 and 0.2 through a
+/// [`dsp_core::LinearSmoother`], so a smoother is always moving somewhere inside a chain.
+pub struct AutoGain {
+    period: u64,
+    counter: u64,
+    smoother: dsp_core::LinearSmoother,
+}
+
+impl AutoGain {
+    pub fn new(period: u64) -> Self {
+        Self {
+            period,
+            counter: 0,
+            smoother: dsp_core::LinearSmoother::new(1.0),
+        }
+    }
+}
+
+impl AudioStage for AutoGain {
+    fn prepare(&mut self, sample_rate: u32, _max_block: usize) {
+        self.smoother.set_ramp(sample_rate, 5.0);
+        self.reset();
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            if self.counter.is_multiple_of(self.period) {
+                let up = (self.counter / self.period).is_multiple_of(2);
+                self.smoother.set_target(if up { 0.2 } else { 1.0 });
+            }
+            self.counter += 1;
+            let g = self.smoother.next();
+            *l *= g;
+            *r *= g;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.counter = 0;
+        self.smoother.set_immediate(1.0);
+    }
+}
+
+/// Bitwise slice equality (distinguishes -0.0/0.0 and NaN payloads).
+pub fn bit_eq(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// Overwrites every sample with a constant, so the wet path can differ from the dry path.
+pub struct Fill(pub f32);
+
+impl AudioStage for Fill {
+    fn prepare(&mut self, _sample_rate: u32, _max_block: usize) {}
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        left.fill(self.0);
+        right.fill(self.0);
+    }
+
+    fn reset(&mut self) {}
+}

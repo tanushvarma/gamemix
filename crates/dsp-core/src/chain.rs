@@ -7,12 +7,20 @@ pub const DEFAULT_BYPASS_FADE_MS: f32 = 10.0;
 pub const MIN_BYPASS_FADE_MS: f32 = 5.0;
 /// Longest allowed bypass crossfade.
 pub const MAX_BYPASS_FADE_MS: f32 = 10.0;
+/// Lookahead budget for the Phase-1 DSP chain (ADR-0002), in milliseconds.
+pub const DSP_LOOKAHEAD_BUDGET_MS: f32 = 1.0;
+
+/// [`DSP_LOOKAHEAD_BUDGET_MS`] in samples at `sample_rate` (rounded down).
+pub fn lookahead_budget_samples(sample_rate: u32) -> usize {
+    (sample_rate as f64 * DSP_LOOKAHEAD_BUDGET_MS as f64 / 1000.0) as usize
+}
 
 /// Fixed, ordered list of stages with a click-free, latency-compensated bypass.
 ///
 /// Stages are fixed at construction; [`prepare`](AudioStage::prepare) sizes every buffer.
 /// The dry signal is delayed by the chain's total latency so that bypass and processed
-/// output are time-aligned, and toggling bypass runs an equal-power crossfade between them.
+/// output are time-aligned, and toggling bypass runs a constant-sum raised-cosine crossfade
+/// between them (`wet + dry == 1`), so the aligned, correlated signals never overshoot.
 /// Stages keep running while bypassed so their state is warm when re-enabled.
 /// Subnormal samples are flushed to zero on the way in and on the way out.
 pub struct Chain {
@@ -68,9 +76,14 @@ impl Chain {
     }
 
     /// Set the bypass crossfade length, clamped to
-    /// [`MIN_BYPASS_FADE_MS`]..=[`MAX_BYPASS_FADE_MS`]. Takes effect at the next `prepare`.
+    /// [`MIN_BYPASS_FADE_MS`]..=[`MAX_BYPASS_FADE_MS`]; `NaN` selects
+    /// [`DEFAULT_BYPASS_FADE_MS`]. Takes effect at the next `prepare`.
     pub fn with_bypass_fade_ms(mut self, fade_ms: f32) -> Self {
-        self.fade_ms = fade_ms.clamp(MIN_BYPASS_FADE_MS, MAX_BYPASS_FADE_MS);
+        self.fade_ms = if fade_ms.is_nan() {
+            DEFAULT_BYPASS_FADE_MS
+        } else {
+            fade_ms.clamp(MIN_BYPASS_FADE_MS, MAX_BYPASS_FADE_MS)
+        };
         self
     }
 
@@ -143,23 +156,28 @@ impl Chain {
         }
 
         let target = if self.bypassed { fade_len } else { 0 };
-        if self.fade_pos == target {
-            if self.bypassed {
-                left.copy_from_slice(dry_l);
-                right.copy_from_slice(dry_r);
+        // Crossfade while the fade is moving; the sample on which it settles and everything
+        // after it take the settled path, so output never depends on where blocks are cut
+        // (no `-0.0 + 0.0` or `inf * 0.0` artefacts from multiplying by exact 0/1).
+        let mut i = 0;
+        while i < n && self.fade_pos != target {
+            if self.fade_pos < target {
+                self.fade_pos += 1;
+            } else {
+                self.fade_pos -= 1;
             }
-        } else {
-            for i in 0..n {
-                if self.fade_pos < target {
-                    self.fade_pos += 1;
-                } else if self.fade_pos > target {
-                    self.fade_pos -= 1;
-                }
-                let gw = self.wet_gain[self.fade_pos];
-                let gd = self.dry_gain[self.fade_pos];
-                left[i] = left[i] * gw + dry_l[i] * gd;
-                right[i] = right[i] * gw + dry_r[i] * gd;
+            if self.fade_pos == target {
+                break;
             }
+            let gw = self.wet_gain[self.fade_pos];
+            let gd = self.dry_gain[self.fade_pos];
+            left[i] = left[i] * gw + dry_l[i] * gd;
+            right[i] = right[i] * gw + dry_r[i] * gd;
+            i += 1;
+        }
+        if self.fade_pos == target && self.bypassed {
+            left[i..].copy_from_slice(&dry_l[i..]);
+            right[i..].copy_from_slice(&dry_r[i..]);
         }
 
         flush_denormals(left);
@@ -186,9 +204,10 @@ impl AudioStage for Chain {
         self.wet_gain = Vec::with_capacity(fade_len + 1);
         self.dry_gain = Vec::with_capacity(fade_len + 1);
         for k in 0..=fade_len {
-            let theta = std::f32::consts::FRAC_PI_2 * k as f32 / fade_len as f32;
-            self.wet_gain.push(theta.cos());
-            self.dry_gain.push(theta.sin());
+            let t = k as f64 / fade_len as f64;
+            let wet = (0.5 * (1.0 + (std::f64::consts::PI * t).cos())) as f32;
+            self.wet_gain.push(wet);
+            self.dry_gain.push(1.0 - wet);
         }
         // Exact endpoints so the settled states are bit-exact wet or dry.
         self.wet_gain[0] = 1.0;
@@ -199,15 +218,18 @@ impl AudioStage for Chain {
         self.fade_pos = if self.bypassed { fade_len } else { 0 };
     }
 
-    /// Process `left`/`right` in place. Blocks longer than `max_block` are split internally;
-    /// if the channel lengths differ only the common prefix is processed.
+    /// Process `left`/`right` in place. Blocks longer than `max_block` are split internally.
+    /// If the channel lengths differ (a caller bug) only the common prefix is processed and the
+    /// longer channel's tail is zeroed, so unprocessed audio never leaks through.
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(left.len(), right.len(), "channel length mismatch");
         debug_assert!(self.max_block > 0, "Chain::process before prepare");
+        let n = left.len().min(right.len());
+        left[n..].fill(0.0);
+        right[n..].fill(0.0);
         if self.max_block == 0 {
             return;
         }
-        let n = left.len().min(right.len());
         for (l, r) in left[..n]
             .chunks_mut(self.max_block)
             .zip(right[..n].chunks_mut(self.max_block))
@@ -216,8 +238,9 @@ impl AudioStage for Chain {
         }
     }
 
+    /// Sum of stage latencies, as measured at the last `prepare` (0 before it).
     fn latency_samples(&self) -> usize {
-        self.stages.iter().map(|s| s.latency_samples()).sum()
+        self.latency
     }
 
     fn reset(&mut self) {

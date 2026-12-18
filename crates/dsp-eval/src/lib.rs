@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use dsp_core::{AudioStage, Chain, Gain, Identity};
+use dsp_core::{lookahead_budget_samples, AudioStage, Chain, Gain, Identity};
 
 /// Required input sample rate.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -16,6 +16,8 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 /// Block size used for offline processing.
 pub const BLOCK: usize = 512;
+/// Accepted range for `gain:<dB>` stages.
+pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -120.0..=24.0;
 
 /// Errors from `dsp-eval`.
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +40,17 @@ pub enum EvalError {
         /// Input channel count.
         channels: u16,
     },
+    /// Planar channels have different lengths.
+    #[error("channel length mismatch: left {left} samples, right {right} samples")]
+    ChannelLengthMismatch {
+        /// Left channel length.
+        left: usize,
+        /// Right channel length.
+        right: usize,
+    },
+    /// The input ends in the middle of a stereo frame.
+    #[error("input has {0} samples, not a whole number of stereo frames")]
+    TruncatedFrame(usize),
     /// Sample encoding hound can read but we do not support.
     #[error("unsupported sample encoding: {0}")]
     UnsupportedEncoding(String),
@@ -77,8 +90,8 @@ impl std::str::FromStr for ChainSpec {
                 ("identity", None) => StageSpec::Identity,
                 ("gain", Some(db)) => {
                     let db: f32 = db.parse().map_err(|_| err("gain needs a dB number"))?;
-                    if !db.is_finite() {
-                        return Err(err("gain must be finite"));
+                    if !GAIN_DB_RANGE.contains(&db) {
+                        return Err(err("gain must be within -120..=24 dB"));
                     }
                     StageSpec::Gain(db)
                 }
@@ -119,6 +132,23 @@ pub struct ProcessReport {
     pub latency_samples: usize,
 }
 
+impl ProcessReport {
+    /// Warning text if the chain latency exceeds the DSP lookahead budget (ADR-0002).
+    pub fn latency_warning(&self) -> Option<String> {
+        latency_warning(self.latency_samples, SAMPLE_RATE)
+    }
+}
+
+/// Warning text if `latency_samples` exceeds the 1 ms DSP lookahead budget (ADR-0002).
+pub fn latency_warning(latency_samples: usize, sample_rate: u32) -> Option<String> {
+    let budget = lookahead_budget_samples(sample_rate);
+    (latency_samples > budget).then(|| {
+        format!(
+            "chain latency {latency_samples} samples exceeds the {budget}-sample (1 ms) DSP lookahead budget (ADR-0002)"
+        )
+    })
+}
+
 /// Read a 48 kHz stereo WAV as planar `f32` in `[-1, 1)`.
 pub fn read_stereo_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
     let mut reader = hound::WavReader::open(path)?;
@@ -144,6 +174,9 @@ pub fn read_stereo_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
             )));
         }
     };
+    if !interleaved.len().is_multiple_of(2) {
+        return Err(EvalError::TruncatedFrame(interleaved.len()));
+    }
     let frames = interleaved.len() / 2;
     let mut left = Vec::with_capacity(frames);
     let mut right = Vec::with_capacity(frames);
@@ -154,8 +187,20 @@ pub fn read_stereo_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
     Ok((left, right))
 }
 
-/// Write planar stereo as a 48 kHz 32-bit float WAV.
+fn check_lengths(left: &[f32], right: &[f32]) -> Result<(), EvalError> {
+    if left.len() == right.len() {
+        Ok(())
+    } else {
+        Err(EvalError::ChannelLengthMismatch {
+            left: left.len(),
+            right: right.len(),
+        })
+    }
+}
+
+/// Write planar stereo as a 48 kHz 32-bit float WAV. Channels must have equal length.
 pub fn write_stereo_wav(path: &Path, left: &[f32], right: &[f32]) -> Result<(), EvalError> {
+    check_lengths(left, right)?;
     let spec = hound::WavSpec {
         channels: CHANNELS,
         sample_rate: SAMPLE_RATE,
@@ -172,11 +217,17 @@ pub fn write_stereo_wav(path: &Path, left: &[f32], right: &[f32]) -> Result<(), 
 }
 
 /// Run `chain` over planar buffers in place, in blocks of [`BLOCK`].
-pub fn process_buffers(chain: &mut Chain, left: &mut [f32], right: &mut [f32]) {
+pub fn process_buffers(
+    chain: &mut Chain,
+    left: &mut [f32],
+    right: &mut [f32],
+) -> Result<(), EvalError> {
+    check_lengths(left, right)?;
     chain.prepare(SAMPLE_RATE, BLOCK);
     for (l, r) in left.chunks_mut(BLOCK).zip(right.chunks_mut(BLOCK)) {
         chain.process(l, r);
     }
+    Ok(())
 }
 
 /// Read `input`, run the chain described by `spec`, write `output`.
@@ -187,7 +238,7 @@ pub fn process_file(
 ) -> Result<ProcessReport, EvalError> {
     let (mut left, mut right) = read_stereo_wav(input)?;
     let mut chain = spec.build();
-    process_buffers(&mut chain, &mut left, &mut right);
+    process_buffers(&mut chain, &mut left, &mut right)?;
     write_stereo_wav(output, &left, &right)?;
     Ok(ProcessReport {
         frames: left.len(),
@@ -217,8 +268,39 @@ mod tests {
             "identity:1",
             "eq:3",
             "identity,",
+            "gain:NaN",
+            "gain:-121",
+            "gain:24.5",
         ] {
             assert!(bad.parse::<ChainSpec>().is_err(), "{bad:?} should fail");
         }
+        for ok in ["gain:-120", "gain:24", "gain:0"] {
+            assert!(ok.parse::<ChainSpec>().is_ok(), "{ok:?} should parse");
+        }
+    }
+
+    #[test]
+    fn warns_when_latency_exceeds_lookahead_budget() {
+        assert_eq!(latency_warning(0, SAMPLE_RATE), None);
+        assert_eq!(latency_warning(48, SAMPLE_RATE), None);
+        let w = latency_warning(49, SAMPLE_RATE).expect("49 > 48 samples");
+        assert!(w.contains("49 samples") && w.contains("ADR-0002"), "{w}");
+    }
+
+    #[test]
+    fn mismatched_channels_are_rejected() {
+        let mut chain = ChainSpec(vec![StageSpec::Identity]).build();
+        let (mut l, mut r) = (vec![0.0; 10], vec![0.0; 9]);
+        assert!(matches!(
+            process_buffers(&mut chain, &mut l, &mut r),
+            Err(EvalError::ChannelLengthMismatch { left: 10, right: 9 })
+        ));
+        let path =
+            std::env::temp_dir().join(format!("dsp-eval-mismatch-{}.wav", std::process::id()));
+        assert!(matches!(
+            write_stereo_wav(&path, &l, &r),
+            Err(EvalError::ChannelLengthMismatch { .. })
+        ));
+        assert!(!path.exists());
     }
 }
