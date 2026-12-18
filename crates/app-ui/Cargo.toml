@@ -1,0 +1,16 @@
+[package]
+name = "app-ui"
+description = "gamemix tray application (stub)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gamemix"
+path = "src/main.rs"
+
+[lints]
+workspace = true

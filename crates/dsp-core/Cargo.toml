@@ -1,0 +1,17 @@
+[package]
+name = "dsp-core"
+description = "Realtime-safe stereo DSP stage trait, chain and reference stages for gamemix."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Per-sample gain recording for shadow-gain attribution (plan R3). Debug/eval only.
+gain-trace = []
+
+[lints]
+workspace = true
