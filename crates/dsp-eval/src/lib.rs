@@ -22,8 +22,10 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 /// Block size used for offline processing.
 pub const BLOCK: usize = 512;
-/// Accepted range for `gain:<dB>` stages.
-pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -120.0..=24.0;
+/// Accepted range for `gain:<dB>` stages (the range `dsp_core::Gain` clamps to; the CLI
+/// rejects rather than silently clamps).
+pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> =
+    dsp_core::GAIN_DB_MIN..=dsp_core::GAIN_DB_MAX;
 
 /// Errors from `dsp-eval`.
 #[derive(Debug, thiserror::Error)]

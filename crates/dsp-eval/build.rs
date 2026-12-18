@@ -1,9 +1,17 @@
 //! Embeds the git commit the binary was built from as `DSP_EVAL_GIT_SHA` (plan R8: the
 //! evaluation log records the code that produced a score, not whatever the caller's working
-//! directory happens to be). `-dirty` is appended when the tree had uncommitted changes at
-//! build time; `unknown` outside a git checkout.
+//! directory happens to be). `-dirty` is appended when `git status --porcelain` reports any
+//! change at build time (tracked edits, staged changes or untracked files); `unknown`
+//! outside a git checkout.
+//!
+//! Reliability: no finite `rerun-if-changed` set covers every way the tree can become dirty
+//! (an untracked file anywhere, an edit outside the watched dirs, a checkout that leaves
+//! mtimes alone). So the script watches a path that never exists, which makes cargo rerun
+//! it on every build. Cost: the `git` calls plus an incremental recompile of `dsp-eval`
+//! (lib, bin and its test binaries; ~0.7 s on a no-op `cargo test --no-run`). Its
+//! dependencies, including `dsp-core`, stay fresh.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn git(args: &[&str]) -> Option<String> {
@@ -14,28 +22,12 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
-    let workspace = manifest_dir.join("../..");
-
-    // Rebuild when HEAD moves or any tracked source changes (dirty flag).
-    if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
-        let dir = Path::new(&dir);
-        println!("cargo:rerun-if-changed={}", dir.join("HEAD").display());
-        println!("cargo:rerun-if-changed={}", dir.join("index").display());
-    }
-    if let Some(common) = git(&["rev-parse", "--git-common-dir"]) {
-        let common = Path::new(&common);
-        println!(
-            "cargo:rerun-if-changed={}",
-            common.join("packed-refs").display()
-        );
-        if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {
-            println!("cargo:rerun-if-changed={}", common.join(r).display());
-        }
-    }
-    for p in ["crates", "Cargo.toml", "Cargo.lock", "docs", "scripts"] {
-        println!("cargo:rerun-if-changed={}", workspace.join(p).display());
-    }
+    // Rerun on every build (see the module doc): cargo treats a missing path as changed.
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets it"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        out_dir.join("always-rerun.sentinel").display()
+    );
 
     let sha = match git(&["rev-parse", "HEAD"]) {
         Some(sha) if !sha.is_empty() => match git(&["status", "--porcelain"]) {

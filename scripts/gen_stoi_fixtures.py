@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.12"
 # dependencies = ["pystoi==0.4.1", "numpy==2.5.5", "scipy==1.18.1"]
 # ///
 """Generate pystoi golden values for the Rust STOI in dsp-eval.

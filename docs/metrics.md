@@ -229,6 +229,10 @@ Threshold class keys are case-insensitive, like event classes (both are lowercas
 dead-ahead enemy shares the self sound's centre image, so a positive dSER can't be
 expected there. A known-limit stratum with > 1 dB loss stays `logged` while the same loss
 in `az0_d15` fails (`known_limit_strata_loss_is_logged_but_other_strata_are_gated`).
+The false-trigger loss follows the same rule on purpose: an enemy alone at 5 m
+dead-ahead/behind is the same physical case R2 exempts, so `false_trigger_loss_db` is
+logged in the known-limit strata and gated in every other stratum (pinned by the same
+test).
 
 **Pass** means that every check is `pass` or `logged`. Coverage rules:
 

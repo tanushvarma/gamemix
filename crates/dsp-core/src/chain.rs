@@ -44,6 +44,12 @@ pub struct Chain {
     // Per-sample wet weight of the bypass crossfade (1 = fully processed), plan R3.
     #[cfg(feature = "gain-trace")]
     fade_trace: Option<crate::GainTrace>,
+    // Audio processed since the last `prepare`/`reset` (stage and dry delay lines may hold it).
+    #[cfg(feature = "gain-trace")]
+    has_history: bool,
+    // The current trace window was opened (enable/clear) with `has_history` set.
+    #[cfg(feature = "gain-trace")]
+    window_has_history: bool,
 }
 
 impl std::fmt::Debug for Chain {
@@ -77,6 +83,10 @@ impl Chain {
             bypassed: false,
             #[cfg(feature = "gain-trace")]
             fade_trace: None,
+            #[cfg(feature = "gain-trace")]
+            has_history: false,
+            #[cfg(feature = "gain-trace")]
+            window_has_history: false,
         }
     }
 
@@ -237,6 +247,10 @@ impl AudioStage for Chain {
         self.dry_gain[fade_len] = 1.0;
 
         self.fade_pos = if self.bypassed { fade_len } else { 0 };
+        #[cfg(feature = "gain-trace")]
+        {
+            self.has_history = false;
+        }
     }
 
     /// Process `left`/`right` in place. Blocks longer than `max_block` are split internally.
@@ -250,6 +264,10 @@ impl AudioStage for Chain {
         right[n..].fill(0.0);
         if self.max_block == 0 {
             return;
+        }
+        #[cfg(feature = "gain-trace")]
+        {
+            self.has_history |= n > 0;
         }
         for (l, r) in left[..n]
             .chunks_mut(self.max_block)
@@ -274,6 +292,10 @@ impl AudioStage for Chain {
         if !self.wet_gain.is_empty() {
             self.fade_pos = if self.bypassed { self.fade_len() } else { 0 };
         }
+        #[cfg(feature = "gain-trace")]
+        {
+            self.has_history = false;
+        }
     }
 
     #[cfg(feature = "gain-trace")]
@@ -284,6 +306,7 @@ impl AudioStage for Chain {
         if let Some(trace) = self.fade_trace.as_mut() {
             trace.clear();
         }
+        self.window_has_history = self.has_history;
     }
 
     /// Enable gain tracing on every stage and on the bypass crossfade, each able to hold
@@ -295,6 +318,7 @@ impl AudioStage for Chain {
             stage.enable_gain_trace(capacity);
         }
         self.fade_trace = Some(crate::GainTrace::with_capacity(capacity));
+        self.window_has_history = self.has_history;
     }
 }
 
@@ -316,10 +340,27 @@ impl Chain {
 
     /// Check that every trace needed for attribution is present, complete and consistent and
     /// that no stage is [`Opaque`](crate::LinearModel::Opaque). Fixed filters are accepted.
-    /// Allocation-free.
+    ///
+    /// A trace window opened (enable or clear) after audio was processed, without a
+    /// `reset`/`prepare` in between, is refused with
+    /// [`TraceError::HistoryBeforeWindow`](crate::TraceError::HistoryBeforeWindow) when that
+    /// earlier audio can still reach the window's output: any latency (delay lines hold it,
+    /// and the gain it was scaled by was never recorded) or any filter stage (its state
+    /// holds it). Zero-latency gain-only chains are memoryless and accepted. Allocation-free.
     pub fn validate_traces(&self) -> Result<(), crate::TraceError> {
         use crate::{LinearModel, TraceError};
         let fade = self.fade_trace.as_ref().ok_or(TraceError::NotEnabled)?;
+        if self.window_has_history
+            && (self.latency > 0
+                || self
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s.linear_model(), LinearModel::Filter(_))))
+        {
+            return Err(TraceError::HistoryBeforeWindow {
+                latency_samples: self.latency,
+            });
+        }
         if fade.dropped() > 0 {
             return Err(TraceError::Truncated {
                 index: None,
@@ -377,7 +418,8 @@ impl Chain {
                 LinearModel::Opaque => return Err(TraceError::Opaque { index }),
                 LinearModel::Gain(trace) => {
                     // Output n saw this stage at its output time n - downstream; earlier
-                    // outputs are downstream delay-line zeros, so their gain is irrelevant.
+                    // outputs are downstream delay-line zeros (validate_traces guarantees
+                    // the window started from clean state), so their gain is irrelevant.
                     for (w, &gi) in wet.iter_mut().skip(downstream).zip(trace.samples()) {
                         *w *= gi as f64;
                     }

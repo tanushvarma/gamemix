@@ -22,7 +22,9 @@ pub enum LinearModel<'a> {
     /// last trace clear.
     Gain(&'a GainTrace),
     /// `y = h * x` on both channels, zero initial state. Any latency is part of `h`; `L` must
-    /// equal the filter's nominal delay so the chain's dry path stays aligned.
+    /// equal the filter's nominal delay so the chain's dry path stays aligned. Attribution
+    /// replays `h` alone and never adds a separate `L`-sample delay: a stage that buffers 4
+    /// samples and then applies `[0.5, 0.5]` reports `Fir([0, 0, 0, 0, 0.5, 0.5])`, `L = 4`.
     Filter(&'a FixedFilter),
     /// Not representable; attribution must refuse.
     Opaque,
@@ -130,6 +132,13 @@ pub enum TraceError {
         /// The bypass trace length.
         expected: usize,
     },
+    /// The trace window was opened after audio had been processed (no `reset`/`prepare`
+    /// since), and that earlier audio still reaches the window through delay lines or
+    /// filter state whose gains were never recorded. Reset before opening the window.
+    HistoryBeforeWindow {
+        /// Chain latency at the time (0 if only filter state is the issue).
+        latency_samples: usize,
+    },
 }
 
 impl std::fmt::Display for TraceError {
@@ -155,6 +164,11 @@ impl std::fmt::Display for TraceError {
             } => write!(
                 f,
                 "stage {index} trace has {len} samples, bypass trace has {expected}"
+            ),
+            TraceError::HistoryBeforeWindow { latency_samples } => write!(
+                f,
+                "trace window opened after processing without a reset; audio from before \
+                 it (latency {latency_samples} samples or filter state) is unattributable"
             ),
         }
     }

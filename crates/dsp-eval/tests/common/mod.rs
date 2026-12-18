@@ -401,11 +401,48 @@ impl AudioStage for FilterStage {
 pub struct Scenario {
     pub stems: Vec<Stem>,
     pub self_events: Vec<EventLabel>,
+    /// Held for the scenario's lifetime; see [`HEAVY_PERMITS`].
+    _permit: HeavyPermit,
+}
+
+/// Most scenarios alive at once per test binary. Scoring one keeps about four full sets of
+/// stems in memory (input, a copy, processed and reference attributions): ~340 MB in debug.
+/// The test harness runs one thread per core, so without a cap peak RSS grows with the
+/// core count (3.4 GB for `scoring_pins` on 10 cores). Three caps each binary at ~1.4 GB.
+pub const HEAVY_PERMITS: usize = 3;
+
+static HEAVY: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// One of [`HEAVY_PERMITS`] slots; released on drop.
+pub struct HeavyPermit(());
+
+impl HeavyPermit {
+    pub fn acquire() -> Self {
+        // A panicking test poisons the lock; the count is still consistent (it is only
+        // changed while held, without panicking), so keep going.
+        let (lock, cvar) = &HEAVY;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *held >= HEAVY_PERMITS {
+            held = cvar.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held += 1;
+        HeavyPermit(())
+    }
+}
+
+impl Drop for HeavyPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &HEAVY;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        cvar.notify_one();
+    }
 }
 
 pub const LEN_S: f64 = 3.0;
 
 pub fn scenario() -> Scenario {
+    let permit = HeavyPermit::acquire();
     let len = (LEN_S * SR) as usize;
     let self_events = vec![
         ev(0.20, 0.30, "gunshot", 0.0, 0.0),
@@ -496,5 +533,9 @@ pub fn scenario() -> Scenario {
     let mut stems = vec![self_stem];
     stems.extend(enemies);
     stems.push(ambient);
-    Scenario { stems, self_events }
+    Scenario {
+        stems,
+        self_events,
+        _permit: permit,
+    }
 }

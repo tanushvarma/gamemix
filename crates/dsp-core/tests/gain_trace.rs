@@ -195,3 +195,70 @@ fn mix_gain_trace_refuses_filters_but_validation_accepts_them() {
     assert_eq!(chain.mix_gain_trace(), Err(TraceError::Filter { index: 1 }));
     assert_eq!(chain.validate_traces(), Ok(()));
 }
+
+#[test]
+fn trace_window_opened_mid_stream_is_refused_unless_memoryless() {
+    const LEN: usize = 512;
+    let x = noise(3, LEN, 0.5);
+    let run = |chain: &mut Chain| {
+        let (mut l, mut r) = (x.clone(), x.clone());
+        chain.process(&mut l, &mut r);
+        l
+    };
+
+    // -6 dB then a 2-sample delay: the delay line holds pre-window audio at the clear.
+    let mut chain = Chain::new(vec![Box::new(Gain::new(-6.0)), Box::new(Delay::new(2))]);
+    chain.prepare(SR, 128);
+    chain.enable_gain_trace(LEN);
+    run(&mut chain);
+    chain.clear_gain_trace();
+    run(&mut chain);
+    assert!(matches!(
+        chain.mix_gain_trace(),
+        Err(TraceError::HistoryBeforeWindow { latency_samples: 2 })
+    ));
+    assert!(chain.validate_traces().is_err());
+
+    // After a reset the window starts clean and the trace is exact again.
+    chain.reset();
+    chain.clear_gain_trace();
+    let out = run(&mut chain);
+    let gain = chain.mix_gain_trace().expect("clean window");
+    let g = 10f64.powf(-6.0 / 20.0);
+    for n in 0..LEN {
+        let want = if n >= 2 { g * x[n - 2] as f64 } else { 0.0 };
+        assert!((gain[n] * if n >= 2 { x[n - 2] as f64 } else { 0.0 } - want).abs() < 1e-6);
+        assert!((out[n] as f64 - want).abs() < 1e-6, "n={n}");
+    }
+
+    // A zero-latency gain-only chain is memoryless: a mid-stream window is fine.
+    let mut chain = Chain::new(vec![Box::new(Gain::new(-6.0))]);
+    chain.prepare(SR, 128);
+    chain.enable_gain_trace(LEN);
+    run(&mut chain);
+    chain.clear_gain_trace();
+    run(&mut chain);
+    let gain = chain.mix_gain_trace().expect("memoryless");
+    assert!(gain.iter().all(|&v| (v - g).abs() < 1e-6));
+}
+
+#[test]
+fn extreme_gain_is_clamped_so_traced_mix_gain_stays_finite() {
+    // db_to_linear(1000) is inf; unclamped, inf * 0 in the bypass crossfade gives NaN.
+    assert_eq!(Gain::new(1000.0).gain_db(), dsp_core::GAIN_DB_MAX);
+    assert_eq!(Gain::new(-1000.0).gain_db(), dsp_core::GAIN_DB_MIN);
+    let mut g = Gain::new(0.0);
+    g.set_gain_db(1e9);
+    assert_eq!(g.gain_db(), dsp_core::GAIN_DB_MAX);
+
+    const LEN: usize = 4096;
+    let mut chain = Chain::new(vec![Box::new(Gain::new(1000.0))]);
+    chain.prepare(SR, 256);
+    chain.enable_gain_trace(LEN);
+    let (mut l, mut r) = (vec![0.0f32; LEN], vec![0.0f32; LEN]);
+    chain.process(&mut l[..LEN / 2], &mut r[..LEN / 2]);
+    chain.set_bypass(true);
+    chain.process(&mut l[LEN / 2..], &mut r[LEN / 2..]);
+    let gain = chain.mix_gain_trace().expect("valid trace");
+    assert!(gain.iter().all(|v| v.is_finite()), "non-finite mix gain");
+}

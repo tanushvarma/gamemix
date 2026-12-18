@@ -186,6 +186,14 @@ fn known_limit_strata_loss_is_logged_but_other_strata_are_gated() {
     assert!(c5.value.unwrap() > 1.0);
     let c15 = check(&r, "enemy_isolated_loss_db", "az0_d15");
     assert_eq!((c15.status, c15.fails_run), (Status::Fail, true));
+    // Same decision in the false-trigger pass (enemy alone, same physical case): loss is
+    // logged in the known-limit strata and gated everywhere else; cues stay gated.
+    let f5 = check(&r, "false_trigger_loss_db", "az0_d5");
+    assert_eq!((f5.status, f5.fails_run), (Status::Logged, false));
+    assert!(f5.value.unwrap() > 1.0);
+    let f15 = check(&r, "false_trigger_loss_db", "az0_d15");
+    assert_eq!((f15.status, f15.fails_run), (Status::Fail, true));
+    assert!(check(&r, "false_trigger_abs_dild_db", "az0_d5").status != Status::Logged);
     // dSER stays logged in known-limit strata (R2 exempts the 5 m dead-ahead/behind case).
     assert_eq!(
         check(&r, "overlap_dser_db", "az0_d5").status,
@@ -673,4 +681,92 @@ fn huge_normalization_guard_masks_everything_without_overflow() {
     };
     let r = score(&sc.stems, &ducker(0), &cfg).unwrap();
     assert_eq!(r.attribution.normalization_db, None);
+}
+
+/// Stage with `latency` samples of buffering whose real processing is `real` taps and whose
+/// reported [`FixedFilter`] is `model` (the `LinearModel::Filter` contract: latency is encoded
+/// in `h`, so a correct model equals the real taps).
+struct LatentFir {
+    real: FilterStage,
+    model: FixedFilter,
+    latency: usize,
+}
+
+impl AudioStage for LatentFir {
+    fn prepare(&mut self, sample_rate: u32, max_block: usize) {
+        self.real.prepare(sample_rate, max_block);
+    }
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.real.process(left, right);
+    }
+    fn latency_samples(&self) -> usize {
+        self.latency
+    }
+    fn reset(&mut self) {
+        self.real.reset();
+    }
+    fn linear_model(&self) -> dsp_core::LinearModel<'_> {
+        dsp_core::LinearModel::Filter(&self.model)
+    }
+}
+
+struct LatentFirChain {
+    model: Vec<f64>,
+}
+
+impl ChainFactory for LatentFirChain {
+    fn build(&self, _: ChainVariant) -> Chain {
+        // 4 samples of buffering, then FIR [0.5, 0.5]; followed by a gain so the filter's
+        // latency must line up with a downstream trace.
+        let real = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+        Chain::new(vec![
+            Box::new(LatentFir {
+                real: FilterStage::new(FixedFilter::Fir(real)),
+                model: FixedFilter::Fir(self.model.clone()),
+                latency: 4,
+            }),
+            Box::new(Gain::new(-6.0)),
+        ])
+    }
+}
+
+#[test]
+fn filter_stage_latency_is_encoded_in_its_taps() {
+    let len = 2_048;
+    let impulse = |at: usize| {
+        let mut s = Stereo::zeros(len);
+        s.left[at] = 1.0;
+        s.right[at] = 0.5;
+        s
+    };
+    let stems = [impulse(100), impulse(700)];
+    let g = 10f64.powf(-6.0 / 20.0);
+
+    // Contract-conforming model (h includes the 4-sample delay): compensated real and
+    // attributed impulse responses match: 0.5 g at t and t + 1.
+    let f = LatentFirChain {
+        model: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5],
+    };
+    let run = run_attributed(&f, ChainVariant::Processed, &stems, 1.0).unwrap();
+    assert_eq!(run.latency_samples, 4);
+    assert!(run.residual_db < -100.0, "{}", run.residual_db);
+    let resp = |t: usize, i: usize| if i == t || i == t + 1 { 0.5 * g } else { 0.0 };
+    for i in 0..len {
+        for (k, t) in [100usize, 700].into_iter().enumerate() {
+            assert!(
+                (run.stems[k].left[i] - resp(t, i)).abs() < 1e-6,
+                "stem {k} i={i}"
+            );
+        }
+        let real = resp(100, i) + resp(700, i);
+        assert!((run.mix_out.left[i] - real).abs() < 1e-6, "mix i={i}");
+    }
+
+    // A model that omits the latency (h = [0.5, 0.5]) is caught by the residual, not
+    // silently misattributed.
+    let f = LatentFirChain {
+        model: vec![0.5, 0.5],
+    };
+    let run = run_attributed(&f, ChainVariant::Processed, &stems, 1.0).unwrap();
+    assert!(run.residual_db > -20.0, "{}", run.residual_db);
 }
