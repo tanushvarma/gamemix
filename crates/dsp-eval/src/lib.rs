@@ -157,7 +157,17 @@ pub fn latency_warning(latency_samples: usize, sample_rate: u32) -> Option<Strin
 
 /// Read a 48 kHz stereo WAV as planar `f32` in `[-1, 1)`.
 pub fn read_stereo_wav(path: &Path) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
-    let mut reader = hound::WavReader::open(path)?;
+    decode_stereo_wav(hound::WavReader::open(path)?)
+}
+
+/// Decode an in-memory 48 kHz stereo WAV (the exact bytes a caller has already hashed).
+pub fn decode_stereo_wav_bytes(bytes: &[u8]) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
+    decode_stereo_wav(hound::WavReader::new(std::io::Cursor::new(bytes))?)
+}
+
+fn decode_stereo_wav<R: std::io::Read>(
+    mut reader: hound::WavReader<R>,
+) -> Result<(Vec<f32>, Vec<f32>), EvalError> {
     let spec = reader.spec();
     if spec.sample_rate != SAMPLE_RATE || spec.channels != CHANNELS {
         return Err(EvalError::UnsupportedFormat {

@@ -7,23 +7,13 @@ use std::process::Command;
 
 use common::*;
 use dsp_eval::write_stereo_wav;
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("dsp-eval-score-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn tmp() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("dsp-eval-score-")
+        .tempdir()
+        .unwrap()
 }
 
 fn write_stem(path: &Path, s: &dsp_eval::attribution::Stereo) {
@@ -86,9 +76,9 @@ fn dsp_eval(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn score_writes_report_with_known_answers() {
-    let dir = TempDir::new("dev");
-    let manifest = setup(&dir.0, "dev");
-    let out = dir.0.join("report.json");
+    let dir = tmp();
+    let manifest = setup(dir.path(), "dev");
+    let out = dir.path().join("report.json");
     let o = dsp_eval(&[
         "score",
         "--manifest",
@@ -127,15 +117,15 @@ fn score_writes_report_with_known_answers() {
         "{failing:?}"
     );
     // Dev runs without an ack are not logged.
-    assert!(!dir.0.join("evaluation-log.jsonl").exists());
+    assert!(!dir.path().join("evaluation-log.jsonl").exists());
 }
 
 #[test]
 fn held_out_guard_refuses_without_ack_and_logs_with_it() {
-    let dir = TempDir::new("held-out");
-    let manifest = setup(&dir.0, "held_out");
-    let out = dir.0.join("report.json");
-    let log = dir.0.join("evaluation-log.jsonl");
+    let dir = tmp();
+    let manifest = setup(dir.path(), "held_out");
+    let out = dir.path().join("report.json");
+    let log = dir.path().join("evaluation-log.jsonl");
     let m = manifest.to_str().unwrap();
     let o = out.to_str().unwrap();
 
@@ -186,7 +176,8 @@ fn held_out_guard_refuses_without_ack_and_logs_with_it() {
     assert_ne!(lines[0]["run_id"], lines[2]["run_id"]);
     assert!(lines[0].get("outcome").is_none());
     let manifest_sha = dsp_eval::manifest::sha256_hex(&std::fs::read(&manifest).unwrap());
-    let self_sha = dsp_eval::manifest::sha256_hex(&std::fs::read(dir.0.join("self.wav")).unwrap());
+    let self_sha =
+        dsp_eval::manifest::sha256_hex(&std::fs::read(dir.path().join("self.wav")).unwrap());
     for l in &lines {
         assert_eq!(l["split"], "held_out");
         assert!(l["chain"].as_str().unwrap().contains("gain:-6"));
@@ -197,14 +188,20 @@ fn held_out_guard_refuses_without_ack_and_logs_with_it() {
         assert_eq!(l["thresholds_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(l["score_config_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(l["stems"][0]["name"], "self");
-        assert_eq!(l["stems"][0]["sha256"], self_sha.as_str());
         assert_eq!(l["stems"].as_array().unwrap().len(), 2);
+        // Intent lines precede any stem read; result lines carry the scored bytes' hash.
+        let want = if l["phase"] == "intent" {
+            dsp_eval::manifest::PENDING_HASH
+        } else {
+            self_sha.as_str()
+        };
+        assert_eq!(l["stems"][0]["sha256"], want, "{l}");
     }
     assert_eq!(lines[1]["outcome"], "fail");
     assert_eq!(lines[3]["outcome"], "fail");
 
     // --eval-log adds a second copy; the canonical log is still appended.
-    let custom = dir.0.join("custom.jsonl");
+    let custom = dir.path().join("custom.jsonl");
     dsp_eval(&[
         "score",
         "--manifest",
@@ -243,12 +240,12 @@ fn read_log(path: &Path) -> Vec<serde_json::Value> {
 
 #[test]
 fn intent_is_logged_before_scoring_and_report() {
-    let dir = TempDir::new("intent");
-    let manifest = setup(&dir.0, "held_out");
+    let dir = tmp();
+    let manifest = setup(dir.path(), "held_out");
     let m = manifest.to_str().unwrap();
-    let out = dir.0.join("report.json");
+    let out = dir.path().join("report.json");
     let o = out.to_str().unwrap();
-    let log = dir.0.join("evaluation-log.jsonl");
+    let log = dir.path().join("evaluation-log.jsonl");
 
     // Unwritable canonical log: refused before scoring, no report.
     std::fs::create_dir(&log).unwrap();
@@ -258,7 +255,7 @@ fn intent_is_logged_before_scoring_and_report() {
     std::fs::remove_dir(&log).unwrap();
 
     // Scoring error after the intent line: both lines present, result records the error.
-    std::fs::write(dir.0.join("enemy.wav"), b"not a wav").unwrap();
+    std::fs::write(dir.path().join("enemy.wav"), b"not a wav").unwrap();
     let r = dsp_eval(&["score", "--manifest", m, "--out", o, "--held-out-ack", "b"]);
     assert_eq!(r.status.code(), Some(1));
     assert!(!out.exists());
@@ -271,8 +268,8 @@ fn intent_is_logged_before_scoring_and_report() {
 
 #[test]
 fn dev_manifest_under_held_out_marker_is_refused() {
-    let dir = TempDir::new("marker");
-    let data = dir.0.join("frozen");
+    let dir = tmp();
+    let data = dir.path().join("frozen");
     std::fs::create_dir_all(&data).unwrap();
     let manifest = setup(&data, "dev");
     std::fs::write(data.join("HELD_OUT"), b"").unwrap();
@@ -305,4 +302,116 @@ fn dev_manifest_under_held_out_marker_is_refused() {
         "{}",
         String::from_utf8_lossy(&r.stderr)
     );
+}
+
+#[test]
+fn report_may_not_alias_an_input_or_a_log() {
+    let dir = tmp();
+    let manifest = setup(dir.path(), "held_out");
+    let m = manifest.to_str().unwrap();
+    let before = std::fs::read(&manifest).unwrap();
+    let log = dir.path().join("evaluation-log.jsonl");
+    let extra = dir.path().join("extra.jsonl");
+    // `sub/..` spellings must resolve to the same file even before it exists.
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let via_sub = |name: &str| dir.path().join("sub").join("..").join(name);
+    for out in [
+        manifest.clone(),
+        via_sub("self.wav"),
+        via_sub("evaluation-log.jsonl"),
+        extra.clone(),
+    ] {
+        let r = dsp_eval(&[
+            "score",
+            "--manifest",
+            m,
+            "--out",
+            out.to_str().unwrap(),
+            "--held-out-ack",
+            "a",
+            "--eval-log",
+            extra.to_str().unwrap(),
+        ]);
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert_eq!(r.status.code(), Some(1), "{out:?}: {err}");
+        assert!(err.contains("aliases"), "{err}");
+    }
+    // The extra log may not alias an input either.
+    let r = dsp_eval(&[
+        "score",
+        "--manifest",
+        m,
+        "--out",
+        dir.path().join("report.json").to_str().unwrap(),
+        "--held-out-ack",
+        "a",
+        "--eval-log",
+        via_sub("enemy.wav").to_str().unwrap(),
+    ]);
+    assert_eq!(r.status.code(), Some(1));
+    // Nothing was written by any refused run.
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    assert!(!log.exists() && !extra.exists());
+    assert!(!dir.path().join("report.json").exists());
+}
+
+#[test]
+fn eval_log_dedupes_by_resolved_location_before_it_exists() {
+    let dir = tmp();
+    let manifest = setup(dir.path(), "held_out");
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let alias = dir
+        .path()
+        .join("sub")
+        .join("..")
+        .join("evaluation-log.jsonl");
+    let log = dir.path().join("evaluation-log.jsonl");
+    assert!(!log.exists());
+    dsp_eval(&[
+        "score",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--out",
+        dir.path().join("report.json").to_str().unwrap(),
+        "--held-out-ack",
+        "a",
+        "--eval-log",
+        alias.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        read_log(&log).len(),
+        2,
+        "one intent + one result, not doubled"
+    );
+}
+
+#[test]
+fn partial_log_line_does_not_merge_with_next_entry() {
+    let dir = tmp();
+    let manifest = setup(dir.path(), "held_out");
+    let log = dir.path().join("evaluation-log.jsonl");
+    std::fs::write(&log, b"{\"phase\":\"intent\",\"cut").unwrap();
+    let r = dsp_eval(&[
+        "score",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--out",
+        dir.path().join("report.json").to_str().unwrap(),
+        "--held-out-ack",
+        "a",
+    ]);
+    assert_eq!(
+        r.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0], "{\"phase\":\"intent\",\"cut");
+    for l in &lines[1..] {
+        serde_json::from_str::<serde_json::Value>(l).unwrap();
+    }
+    assert!(text.ends_with('\n'));
 }

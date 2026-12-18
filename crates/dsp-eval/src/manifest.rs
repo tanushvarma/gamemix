@@ -23,11 +23,15 @@
 //!
 //! A `held_out` manifest is scored only with `--held-out-ack <reason>`. Every acknowledged run
 //! appends two JSON lines to `evaluation-log.jsonl` next to the manifest (always; `--eval-log`
-//! only adds a second copy): an `intent` line *before* any stem is read or any report is
-//! written, and a `result` line afterwards. Both carry the build's git SHA (embedded at
-//! compile time), the manifest content hash, the effective score-config/threshold hashes and
-//! every stem file's hash. Stem paths must be relative without `..`, and a `dev` manifest
-//! whose stems resolve under a directory containing a `HELD_OUT` marker file is refused.
+//! only adds a second copy, deduplicated by resolved location): an `intent` line *before* any
+//! stem is read or any report is written, and a `result` line afterwards. Both carry the
+//! build's git SHA (embedded at compile time), the hash of the manifest bytes that were
+//! parsed and the effective score-config/threshold hashes. Stem hashes are `pending` in the
+//! intent line; the result line records the hash of the exact bytes each stem was decoded
+//! from. Each entry is one write of a complete line, and a previous partial line can't merge
+//! with it. The report path may not alias an input or a log. Stem paths must be relative
+//! without `..`, and a `dev` manifest whose stems resolve under a directory containing a
+//! `HELD_OUT` marker file is refused.
 //!
 //! The guard prevents accidents and casual misuse (scoring the test set without noticing,
 //! tuning against it unlogged). It is not a security boundary: anyone who can edit the
@@ -41,7 +45,7 @@ use sha2::{Digest, Sha256};
 
 use crate::attribution::{ChainFactory, ChainVariant, Stereo};
 use crate::score::{EventLabel, ScoreConfig, Stem, StemRole};
-use crate::{read_stereo_wav, ChainSpec, EvalError};
+use crate::{decode_stereo_wav_bytes, ChainSpec, EvalError};
 use dsp_core::Chain;
 
 /// Which data split a manifest evaluates. Mandatory in every manifest (no default), so a
@@ -139,6 +143,16 @@ pub enum ManifestError {
         /// Directory holding the `HELD_OUT` marker.
         marker_dir: PathBuf,
     },
+    /// An output (report or evaluation log) would overwrite an input or another output.
+    #[error("{what} {path} aliases {other}; choose a distinct path")]
+    OutputAlias {
+        /// Which destination (`report` or `evaluation log`).
+        what: &'static str,
+        /// The destination as given.
+        path: PathBuf,
+        /// What it collides with.
+        other: String,
+    },
 }
 
 /// Name of the marker file that flags a directory tree as held-out data.
@@ -147,11 +161,21 @@ pub const HELD_OUT_MARKER: &str = "HELD_OUT";
 impl Manifest {
     /// Read and parse `path`.
     pub fn load(path: &Path) -> Result<Self, ManifestError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ManifestError::Io {
+        let bytes = std::fs::read(path).map_err(|source| ManifestError::Io {
             path: path.to_owned(),
             source,
         })?;
-        Self::parse(&text).map_err(|e| match e {
+        Self::from_bytes(path, &bytes)
+    }
+
+    /// Parse manifest file contents already read from `path` (so a caller can hash exactly
+    /// the bytes it parses).
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ManifestError> {
+        let text = std::str::from_utf8(bytes).map_err(|e| ManifestError::Io {
+            path: path.to_owned(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        })?;
+        Self::parse(text).map_err(|e| match e {
             ManifestError::Parse { source, .. } => ManifestError::Parse {
                 path: path.to_owned(),
                 source,
@@ -213,9 +237,30 @@ impl Manifest {
 
     /// Read every stem WAV (paths relative to `base_dir`). All stems must be equally long.
     pub fn load_stems(&self, base_dir: &Path) -> Result<Vec<Stem>, ManifestError> {
+        self.load_stems_hashed(base_dir, &mut Vec::new())
+    }
+
+    /// [`Manifest::load_stems`], reading each WAV once and hashing exactly the bytes that
+    /// are decoded. Hashes are pushed to `hashes` as stems are read, so on error it holds
+    /// the stems read so far.
+    pub fn load_stems_hashed(
+        &self,
+        base_dir: &Path,
+        hashes: &mut Vec<StemHash>,
+    ) -> Result<Vec<Stem>, ManifestError> {
         let mut out: Vec<Stem> = Vec::with_capacity(self.stems.len());
         for entry in &self.stems {
-            let (l, r) = read_stereo_wav(&base_dir.join(&entry.wav))?;
+            let path = base_dir.join(&entry.wav);
+            let bytes = std::fs::read(&path).map_err(|source| ManifestError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            hashes.push(StemHash {
+                name: entry.name.clone(),
+                wav: entry.wav.clone(),
+                sha256: sha256_hex(&bytes),
+            });
+            let (l, r) = decode_stereo_wav_bytes(&bytes)?;
             if let Some(first) = out.first() {
                 if first.audio.len() != l.len() {
                     return Err(ManifestError::Invalid(format!(
@@ -291,9 +336,13 @@ pub struct StemHash {
     pub name: String,
     /// Path as written in the manifest.
     pub wav: PathBuf,
-    /// Hex SHA-256 of the file bytes.
+    /// Hex SHA-256 of the file bytes, or [`PENDING_HASH`] in an intent line (stems are not
+    /// read until the intent is logged).
     pub sha256: String,
 }
+
+/// Stem hash placeholder in intent lines and for stems a failed run never read.
+pub const PENDING_HASH: &str = "pending";
 
 /// One line of the evaluation log (JSON Lines). Each acknowledged run writes an
 /// [`LogPhase::Intent`] line and then a [`LogPhase::Result`] line with the same `run_id`.
@@ -318,7 +367,8 @@ pub struct EvalLogEntry {
     pub thresholds_sha256: String,
     /// Hex SHA-256 of the full effective score config (canonical JSON).
     pub score_config_sha256: String,
-    /// Every stem file's hash, in manifest order.
+    /// Every stem file, in manifest order: [`PENDING_HASH`] in the intent line; in the result
+    /// line, the hash of the bytes actually scored (still pending if never read).
     pub stems: Vec<StemHash>,
     /// Split evaluated.
     pub split: Split,
@@ -330,19 +380,35 @@ pub struct EvalLogEntry {
 }
 
 /// Append `entry` as one JSON line to `path` (created if missing) and fsync.
+///
+/// The entry goes out in a single write of a complete line. If the file is non-empty and
+/// doesn't end in `\n` (an earlier write was cut short), a `\n` is prepended so the
+/// partial line can't merge with this entry; the partial line itself is left as is.
 pub fn append_eval_log(path: &Path, entry: &EvalLogEntry) -> Result<(), ManifestError> {
+    use std::io::{Read, Seek, SeekFrom};
     let io = |source| ManifestError::Io {
         path: path.to_owned(),
         source,
     };
-    let mut line = serde_json::to_string(entry).expect("log entry serialises");
-    line.push('\n');
     let mut f = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .map_err(io)?;
-    f.write_all(line.as_bytes()).map_err(io)?;
+    let len = f.metadata().map_err(io)?.len();
+    let mut buf = String::new();
+    if len > 0 {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1)).map_err(io)?;
+        f.read_exact(&mut last).map_err(io)?;
+        if last[0] != b'\n' {
+            buf.push('\n');
+        }
+    }
+    buf.push_str(&serde_json::to_string(entry).expect("log entry serialises"));
+    buf.push('\n');
+    f.write_all(buf.as_bytes()).map_err(io)?;
     f.sync_all().map_err(io)
 }
 
@@ -412,6 +478,51 @@ pub enum ScoreRunError {
     /// Scoring refused the input.
     #[error(transparent)]
     Score(#[from] crate::score::ScoreError),
+    /// The run failed and its result line could not be logged either.
+    #[error("{run}; additionally, logging the result line failed: {log}")]
+    RunAndLogFailed {
+        /// Why the run failed.
+        run: Box<ScoreRunError>,
+        /// Why the result line could not be written.
+        log: ManifestError,
+    },
+}
+
+/// Combine a run's outcome with the outcome of logging its result line: a run error is
+/// never masked by a log error, and neither is dropped when both happen.
+pub fn finish_run<T>(
+    run: Result<T, ScoreRunError>,
+    log: Result<(), ManifestError>,
+) -> Result<T, ScoreRunError> {
+    match (run, log) {
+        (Ok(v), Ok(())) => Ok(v),
+        (Ok(_), Err(log)) => Err(log.into()),
+        (Err(run), Ok(())) => Err(run),
+        (Err(run), Err(log)) => Err(ScoreRunError::RunAndLogFailed {
+            run: Box::new(run),
+            log,
+        }),
+    }
+}
+
+/// Resolve `p` for alias comparison: canonical if it exists, otherwise the canonical parent
+/// joined with the file name (so not-yet-created files still compare by real location),
+/// falling back to the path made absolute against the current directory.
+fn resolve_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_owned()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|d| d.join(name))
+            .unwrap_or(abs),
+        _ => abs,
+    }
 }
 
 /// Canonical evaluation log for a manifest: `evaluation-log.jsonl` in its directory.
@@ -454,24 +565,78 @@ fn hash_json<T: Serialize>(v: &T) -> String {
 
 /// Load, guard, score and write the report.
 ///
-/// Order for an acknowledged run (held-out, or dev with `--held-out-ack`): guard -> hash
-/// manifest/config/stems -> append the intent line to the canonical log (and the optional
-/// copy) -> read stems, score, write the report -> append the result line, whatever the
-/// outcome. A failure to write the intent line aborts before any scoring.
+/// Order for an acknowledged run (held-out, or dev with `--held-out-ack`): read the manifest
+/// once (parse and hash the same bytes) -> guard -> validate every destination (the report
+/// may not alias an input or a log; logs are deduplicated by resolved location) -> append
+/// the intent line (manifest/config hashes, stem hashes pending) to the canonical log and
+/// the optional copy -> read each stem once (hash and decode the same bytes), score, write
+/// the report -> append the result line with the verified stem hashes, whatever the
+/// outcome. A failure to write the intent line aborts before any stem is read. If the run
+/// fails and the result line can't be written either, both errors are returned.
 pub fn score_manifest(run: &ScoreRun<'_>) -> Result<crate::score::Report, ScoreRunError> {
     let io = |path: &Path| {
         let path = path.to_owned();
         move |source| ManifestError::Io { path, source }
     };
+    // Read the manifest once: these bytes are both parsed and hashed.
     let manifest_bytes = std::fs::read(run.manifest).map_err(io(run.manifest))?;
-    let manifest = Manifest::load(run.manifest)?;
+    let manifest = Manifest::from_bytes(run.manifest, &manifest_bytes)?;
     let base_dir = run.manifest.parent().unwrap_or(Path::new("."));
     check_held_out_markers(&manifest, base_dir)?;
     let reason = held_out_guard(manifest.split, run.held_out_ack)?;
     let factory = manifest.factory()?;
 
-    let score = || -> Result<crate::score::Report, ScoreRunError> {
-        let stems = manifest.load_stems(base_dir)?;
+    // Validate every destination before the first write: the report must not alias an input
+    // or a log, and the extra log must not alias an input. Logs are deduplicated by resolved
+    // location, even when they don't exist yet.
+    let canonical = canonical_eval_log(run.manifest);
+    let mut inputs: Vec<(String, PathBuf)> =
+        vec![("the manifest".to_owned(), resolve_path(run.manifest))];
+    for e in &manifest.stems {
+        inputs.push((
+            format!("stem {:?}", e.name),
+            resolve_path(&base_dir.join(&e.wav)),
+        ));
+    }
+    let mut logs = vec![canonical.clone()];
+    let mut log_keys = vec![resolve_path(&canonical)];
+    if let Some(extra) = run.eval_log {
+        let key = resolve_path(extra);
+        if let Some((what, _)) = inputs.iter().find(|(_, p)| *p == key) {
+            return Err(ManifestError::OutputAlias {
+                what: "evaluation log",
+                path: extra.to_owned(),
+                other: what.clone(),
+            }
+            .into());
+        }
+        if !log_keys.contains(&key) {
+            logs.push(extra.to_owned());
+            log_keys.push(key);
+        }
+    }
+    let out_key = resolve_path(run.out);
+    if let Some(other) = inputs
+        .iter()
+        .find(|(_, p)| *p == out_key)
+        .map(|(w, _)| w.clone())
+        .or_else(|| {
+            log_keys
+                .contains(&out_key)
+                .then(|| "an evaluation log".to_owned())
+        })
+    {
+        return Err(ManifestError::OutputAlias {
+            what: "report",
+            path: run.out.to_owned(),
+            other,
+        }
+        .into());
+    }
+
+    let mut hashes = Vec::with_capacity(manifest.stems.len());
+    let mut score = || -> Result<crate::score::Report, ScoreRunError> {
+        let stems = manifest.load_stems_hashed(base_dir, &mut hashes)?;
         let report = crate::score::score(&stems, &factory, &manifest.score)?;
         let json = serde_json::to_string_pretty(&report).expect("report serialises");
         std::fs::write(run.out, json + "\n").map_err(io(run.out))?;
@@ -482,28 +647,17 @@ pub fn score_manifest(run: &ScoreRun<'_>) -> Result<crate::score::Report, ScoreR
         return score();
     };
 
-    let mut logs = vec![canonical_eval_log(run.manifest)];
-    if let Some(extra) = run.eval_log {
-        let same = match (
-            std::fs::canonicalize(&logs[0]),
-            std::fs::canonicalize(extra),
-        ) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => extra == logs[0],
-        };
-        if !same {
-            logs.push(extra.to_owned());
-        }
-    }
-    let mut stems = Vec::with_capacity(manifest.stems.len());
-    for e in &manifest.stems {
-        let path = base_dir.join(&e.wav);
-        stems.push(StemHash {
+    // The intent line is logged before any stem is read: stem hashes are pending here and
+    // recorded, for the bytes actually scored, in the result line.
+    let pending: Vec<StemHash> = manifest
+        .stems
+        .iter()
+        .map(|e| StemHash {
             name: e.name.clone(),
             wav: e.wav.clone(),
-            sha256: sha256_hex(&std::fs::read(&path).map_err(io(&path))?),
-        });
-    }
+            sha256: PENDING_HASH.to_owned(),
+        })
+        .collect();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -518,7 +672,7 @@ pub fn score_manifest(run: &ScoreRun<'_>) -> Result<crate::score::Report, ScoreR
         manifest_sha256: sha256_hex(&manifest_bytes),
         thresholds_sha256: hash_json(&manifest.score.thresholds),
         score_config_sha256: hash_json(&manifest.score),
-        stems,
+        stems: pending.clone(),
         split: manifest.split,
         chain: factory.describe(),
         outcome: None,
@@ -531,20 +685,48 @@ pub fn score_manifest(run: &ScoreRun<'_>) -> Result<crate::score::Report, ScoreR
 
     entry.phase = LogPhase::Result;
     entry.timestamp = now_rfc3339();
+    entry.stems = pending;
+    for (slot, h) in entry.stems.iter_mut().zip(hashes) {
+        *slot = h;
+    }
     entry.outcome = Some(match &result {
         Ok(r) if r.pass => "pass".to_owned(),
         Ok(_) => "fail".to_owned(),
         Err(e) => format!("error: {e}"),
     });
+    // Try every destination even if one fails; report the first failure.
+    let mut logged = Ok(());
     for log in &logs {
-        append_eval_log(log, &entry)?;
+        if let Err(e) = append_eval_log(log, &entry) {
+            if logged.is_ok() {
+                logged = Err(e);
+            }
+        }
     }
-    result
+    finish_run(result, logged)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_run_keeps_both_errors() {
+        let run_err = || ScoreRunError::from(ManifestError::Invalid("bad stem".into()));
+        let log_err = || ManifestError::Invalid("disk full".into());
+        assert_eq!(finish_run(Ok(1), Ok(())).unwrap(), 1);
+        let e = finish_run::<()>(Ok(()), Err(log_err())).unwrap_err();
+        assert!(e.to_string().contains("disk full"), "{e}");
+        let e = finish_run::<()>(Err(run_err()), Ok(())).unwrap_err();
+        assert!(e.to_string().contains("bad stem"), "{e}");
+        let e = finish_run::<()>(Err(run_err()), Err(log_err())).unwrap_err();
+        assert!(matches!(e, ScoreRunError::RunAndLogFailed { .. }));
+        let msg = e.to_string();
+        assert!(
+            msg.contains("bad stem") && msg.contains("disk full"),
+            "{msg}"
+        );
+    }
 
     #[test]
     fn rfc3339_known_instants() {
