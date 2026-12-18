@@ -88,9 +88,10 @@ impl EnginePeriod {
         }
     }
 
-    /// Whether the engine allows a period below its default (true low-latency support).
+    /// Whether the engine allows a non-zero period below its default (true low-latency
+    /// support). A zero minimum is a driver reporting nonsense, not low latency.
     pub fn supports_low_latency(&self) -> bool {
-        self.min_frames < self.default_frames
+        self.min_frames > 0 && self.min_frames < self.default_frames
     }
 }
 
@@ -168,6 +169,10 @@ mod tests {
         assert_eq!(p.max_ms, 10.0);
         assert!(p.supports_low_latency());
         assert!(!EnginePeriod::from_frames(48_000, 480, 480, 480, 480).supports_low_latency());
+        assert!(
+            !EnginePeriod::from_frames(48_000, 480, 0, 0, 480).supports_low_latency(),
+            "a zero minimum period is not low-latency support"
+        );
     }
 
     #[test]

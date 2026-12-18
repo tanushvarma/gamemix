@@ -1,5 +1,6 @@
 //! `audio-win --selftest [--json out.json]`: probe the PC's audio setup and report.
 
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -32,19 +33,37 @@ fn main() -> ExitCode {
     }
 
     let report = audio_win::selftest::run();
-    print!("{}", report.render_text());
 
-    if let Some(path) = &cli.json {
-        let written = serde_json::to_string_pretty(&report)
+    // Write the JSON before printing, so a closed stdout can never lose the file.
+    let json_error = cli.json.as_ref().and_then(|path| {
+        serde_json::to_string_pretty(&report)
             .map_err(|e| e.to_string())
-            .and_then(|json| std::fs::write(path, json + "\n").map_err(|e| e.to_string()));
-        match written {
-            Ok(()) => println!("JSON report written to {}", path.display()),
-            Err(e) => {
-                eprintln!("error: could not write {}: {e}", path.display());
-                return ExitCode::from(exit_code::ERROR);
-            }
-        }
+            .and_then(|json| std::fs::write(path, json + "\n").map_err(|e| e.to_string()))
+            .err()
+            .map(|e| format!("could not write {}: {e}", path.display()))
+    });
+
+    let mut text = report.render_text();
+    if let (Some(path), None) = (&cli.json, &json_error) {
+        text.push_str(&format!("JSON report written to {}\n", path.display()));
+    }
+    if let Err(e) = print_stdout(&text) {
+        eprintln!("error: could not print the report: {e}");
+        return ExitCode::from(exit_code::ERROR);
+    }
+
+    if let Some(e) = json_error {
+        eprintln!("error: {e}");
+        return ExitCode::from(exit_code::ERROR);
     }
     ExitCode::from(report.summary.exit_code)
+}
+
+/// Print to stdout; a closed pipe (e.g. `| head`) is not an error, unlike `print!`'s panic.
+fn print_stdout(text: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
 }

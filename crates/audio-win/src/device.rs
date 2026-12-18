@@ -87,6 +87,29 @@ pub fn vb_cable_role(friendly_name: &str, direction: Direction) -> Option<VbCabl
     }
 }
 
+/// A friendly name the selftest can show and match: `Err` (recorded as an endpoint error) when
+/// it is empty or only whitespace.
+pub fn check_friendly_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        Err("empty friendly name; VB-CABLE detection impossible for this endpoint".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// Where an endpoint's [`MixFormat`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatSource {
+    /// `IAudioClient::GetMixFormat` (render endpoints and VB-CABLE Output): the format gamemix
+    /// would open the stream with.
+    MixFormat,
+    /// The endpoint's `PKEY_AudioEngine_DeviceFormat` property (other capture endpoints, read
+    /// without activating an audio client so no microphone is opened): the shared-mode device
+    /// format, which may differ from the mix format in sample encoding.
+    DeviceFormatProperty,
+}
+
 /// Everything the selftest learns about one endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointInfo {
@@ -102,11 +125,13 @@ pub struct EndpointInfo {
     pub default_roles: Vec<DefaultRole>,
     /// Set when the name identifies a VB-CABLE endpoint.
     pub vb_cable: Option<VbCableRole>,
-    /// Shared-mode mix format (active endpoints only).
+    /// Shared-mode format (active endpoints only); see `format_source`.
     pub mix_format: Option<MixFormat>,
+    /// Where `mix_format` was read from.
+    pub format_source: Option<FormatSource>,
     /// 48 kHz / stereo verdict for `mix_format`.
     pub format_check: Option<FormatCheck>,
-    /// Period probes (active endpoints only).
+    /// Period probes (active render endpoints and VB-CABLE Output only).
     pub periods: Option<PeriodReport>,
     /// Probe failures for this endpoint (property store, activation, mix format).
     pub errors: Vec<String>,
@@ -177,6 +202,14 @@ mod tests {
         ] {
             assert_eq!(vb_cable_role(name, Direction::Render), None, "{name}");
             assert_eq!(vb_cable_role(name, Direction::Capture), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn empty_friendly_names_are_errors() {
+        assert!(check_friendly_name("Headphones").is_ok());
+        for name in ["", "   ", "\t"] {
+            assert!(check_friendly_name(name).is_err(), "{name:?}");
         }
     }
 

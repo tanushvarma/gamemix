@@ -80,6 +80,12 @@ mod tests {
             assert!(now >= last);
             last = now;
         }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let later = clock.now_nanos();
+        assert!(
+            later >= last + 1_000_000,
+            "clock did not advance across a 5 ms sleep: {last} -> {later}"
+        );
     }
 
     #[test]

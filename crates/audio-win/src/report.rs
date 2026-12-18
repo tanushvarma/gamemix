@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::device::{DefaultRole, Direction, EndpointInfo, VbCableRole};
 use crate::format::FormatCheck;
+use crate::io::AUDCLNT_E_SERVICE_NOT_RUNNING;
 use crate::period::{DevicePeriodProbe, EnginePeriodProbe, OsFailure};
 
 /// Bumped whenever a field is removed or changes meaning.
@@ -29,7 +30,8 @@ pub mod exit_code {
     pub const NO_ENDPOINTS: u8 = 3;
     /// Not running on Windows.
     pub const UNSUPPORTED_PLATFORM: u8 = 4;
-    /// The selftest itself could not finish (e.g. the JSON file could not be written).
+    /// The selftest itself could not finish: the probes timed out or crashed, endpoint
+    /// enumeration failed unexpectedly, or the JSON file could not be written.
     pub const ERROR: u8 = 5;
     /// Bad command line.
     pub const USAGE: u8 = 64;
@@ -85,13 +87,61 @@ pub enum MmcssResult {
     },
 }
 
+/// Endpoint enumeration failed for one data flow, or entirely (`direction: None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumerationError {
+    /// The flow whose list could not be read; `None` when enumeration could not start at all
+    /// (COM initialization, `IMMDeviceEnumerator` creation).
+    pub direction: Option<Direction>,
+    /// The failing call.
+    pub error: OsFailure,
+}
+
+impl EnumerationError {
+    /// `AUDCLNT_E_SERVICE_NOT_RUNNING`: an expected "no audio" condition, not a probe bug.
+    pub fn is_service_not_running(&self) -> bool {
+        self.error.code == Some(AUDCLNT_E_SERVICE_NOT_RUNNING)
+    }
+
+    fn describe(&self) -> String {
+        match self.direction {
+            Some(Direction::Render) => format!("render: {}", self.error.message),
+            Some(Direction::Capture) => format!("capture: {}", self.error.message),
+            None => self.error.message.clone(),
+        }
+    }
+}
+
+/// How the probe thread failed to deliver its facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailureKind {
+    /// It did not answer within the timeout (e.g. a driver hung).
+    Timeout,
+    /// It panicked.
+    Panicked,
+    /// It could not be started.
+    SpawnFailed,
+}
+
+/// The device probes did not complete; whatever was gathered before them is still reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeFailure {
+    /// What went wrong.
+    pub kind: ProbeFailureKind,
+    /// Detail for humans.
+    pub message: String,
+}
+
 /// Raw facts gathered by a platform backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelftestInput {
-    /// OS facts.
+    /// OS facts (gathered before, and independently of, the device probes).
     pub os: OsInfo,
-    /// Set when endpoint enumeration itself failed (e.g. audio service not running).
-    pub enumeration_error: Option<String>,
+    /// Set when the device probes timed out, panicked or could not start.
+    pub probe_failure: Option<ProbeFailure>,
+    /// Enumeration failures; a failed flow does not discard the other flow's endpoints.
+    pub enumeration_errors: Vec<EnumerationError>,
     /// All render and capture endpoints, in every state.
     pub endpoints: Vec<EndpointInfo>,
     /// MMCSS probe.
@@ -141,10 +191,14 @@ pub enum SummaryStatus {
     Warn,
     /// Some check failed.
     Fail,
-    /// No active audio endpoints.
+    /// No active audio endpoints, or the Windows Audio service is not running.
     NoEndpoints,
     /// Not Windows.
     UnsupportedPlatform,
+    /// The device probes did not answer in time.
+    ProbeTimeout,
+    /// The device probes crashed or could not start, or enumeration failed unexpectedly.
+    ProbeError,
 }
 
 impl SummaryStatus {
@@ -156,6 +210,7 @@ impl SummaryStatus {
             Self::Fail => exit_code::FAIL,
             Self::NoEndpoints => exit_code::NO_ENDPOINTS,
             Self::UnsupportedPlatform => exit_code::UNSUPPORTED_PLATFORM,
+            Self::ProbeTimeout | Self::ProbeError => exit_code::ERROR,
         }
     }
 }
@@ -206,8 +261,10 @@ pub struct SelftestReport {
     pub os: OsInfo,
     /// Process loopback available (Windows build >= 20348).
     pub process_loopback_eligible: bool,
-    /// Endpoint enumeration failure, if any.
-    pub enumeration_error: Option<String>,
+    /// Device probe failure (timeout, panic), if any.
+    pub probe_failure: Option<ProbeFailure>,
+    /// Endpoint enumeration failures, per flow.
+    pub enumeration_errors: Vec<EnumerationError>,
     /// Every endpoint found.
     pub endpoints: Vec<EndpointInfo>,
     /// VB-CABLE presence.
@@ -227,7 +284,8 @@ impl SelftestReport {
     pub fn evaluate(input: SelftestInput) -> Self {
         let SelftestInput {
             os,
-            enumeration_error,
+            probe_failure,
+            enumeration_errors,
             endpoints,
             mmcss,
         } = input;
@@ -251,7 +309,8 @@ impl SelftestReport {
             tool_version: env!("CARGO_PKG_VERSION").to_owned(),
             process_loopback_eligible: os.process_loopback_eligible(),
             os,
-            enumeration_error,
+            probe_failure,
+            enumeration_errors,
             endpoints,
             vb_cable,
             default_render,
@@ -282,12 +341,36 @@ impl SelftestReport {
 
         report.checks = build_checks(&report);
         let active = report.endpoints.iter().filter(|e| e.is_active()).count();
-        report.summary = if active == 0 {
-            let why = match &report.enumeration_error {
-                Some(err) => format!("no audio endpoints (enumeration failed: {err})"),
-                None => "no audio endpoints: no active render or capture device".to_owned(),
+        let unexpected_enumeration_error = report
+            .enumeration_errors
+            .iter()
+            .find(|e| !e.is_service_not_running());
+        report.summary = if let Some(pf) = &report.probe_failure {
+            let status = match pf.kind {
+                ProbeFailureKind::Timeout => SummaryStatus::ProbeTimeout,
+                ProbeFailureKind::Panicked | ProbeFailureKind::SpawnFailed => {
+                    SummaryStatus::ProbeError
+                }
             };
-            summary(SummaryStatus::NoEndpoints, why)
+            summary(
+                status,
+                format!("ERROR: device probes failed: {}", pf.message),
+            )
+        } else if active == 0 {
+            match unexpected_enumeration_error {
+                Some(err) => summary(
+                    SummaryStatus::ProbeError,
+                    format!("ERROR: endpoint enumeration failed ({})", err.describe()),
+                ),
+                None if report.enumeration_errors.is_empty() => summary(
+                    SummaryStatus::NoEndpoints,
+                    "no audio endpoints: no active render or capture device",
+                ),
+                None => summary(
+                    SummaryStatus::NoEndpoints,
+                    "no audio endpoints: the Windows Audio service is not running",
+                ),
+            }
         } else {
             let worst = report.checks.iter().map(|c| c.status).max();
             let failing: Vec<&str> = report
@@ -348,8 +431,11 @@ impl SelftestReport {
                     .unwrap_or_default()
             )?,
         }
-        if let Some(err) = &self.enumeration_error {
-            writeln!(out, "Endpoint enumeration failed: {err}")?;
+        if let Some(pf) = &self.probe_failure {
+            writeln!(out, "Device probes failed: {}", pf.message)?;
+        }
+        for err in &self.enumeration_errors {
+            writeln!(out, "Endpoint enumeration failed: {}", err.describe())?;
         }
 
         writeln!(out, "\nEndpoints ({}):", self.endpoints.len())?;
@@ -483,6 +569,14 @@ fn build_checks(report: &SelftestReport) -> Vec<Check> {
     use CheckStatus::{Fail, Pass, Warn};
     let mut checks = Vec::new();
 
+    if let Some(pf) = &report.probe_failure {
+        checks.push(Check::new(
+            "probe",
+            Fail,
+            format!("device probes did not complete: {}", pf.message),
+        ));
+    }
+
     // OS build / process loopback eligibility.
     checks.push(match report.os.version {
         Some(v) if v.build >= PROCESS_LOOPBACK_MIN_BUILD => Check::new(
@@ -517,13 +611,20 @@ fn build_checks(report: &SelftestReport) -> Vec<Check> {
             .count()
     };
     let (render, capture) = (count(Direction::Render), count(Direction::Capture));
+    let enumeration_detail = report
+        .enumeration_errors
+        .iter()
+        .map(EnumerationError::describe)
+        .collect::<Vec<_>>()
+        .join("; ");
     checks.push(if render + capture == 0 {
         Check::new(
             "endpoints",
             Fail,
-            match &report.enumeration_error {
-                Some(err) => format!("no audio endpoints (enumeration failed: {err})"),
-                None => "no audio endpoints".to_owned(),
+            if enumeration_detail.is_empty() {
+                "no audio endpoints".to_owned()
+            } else {
+                format!("no audio endpoints (enumeration failed: {enumeration_detail})")
             },
         )
     } else {
@@ -533,6 +634,13 @@ fn build_checks(report: &SelftestReport) -> Vec<Check> {
             format!("{render} active render, {capture} active capture"),
         )
     });
+    if render + capture > 0 && !enumeration_detail.is_empty() {
+        checks.push(Check::new(
+            "endpoint_enumeration",
+            Warn,
+            format!("some endpoints could not be listed: {enumeration_detail}"),
+        ));
+    }
     let probe_errors: Vec<&str> = report
         .endpoints
         .iter()
@@ -642,14 +750,21 @@ fn build_checks(report: &SelftestReport) -> Vec<Check> {
                 None => Some(format!("{}: mix format could not be read", e.name)),
             })
             .collect();
-        checks.push(if refused.is_empty() {
+        checks.push(if !refused.is_empty() {
+            Check::new("vb_cable_format", Fail, refused.join(" | "))
+        } else if vb.present {
             Check::new(
                 "vb_cable_format",
                 Pass,
-                "VB-CABLE endpoints are 48000 Hz stereo",
+                "CABLE Input and CABLE Output are 48000 Hz stereo",
             )
         } else {
-            Check::new("vb_cable_format", Fail, refused.join(" | "))
+            // Only one side is active: it is fine, but the pair cannot be vouched for.
+            Check::new(
+                "vb_cable_format",
+                Warn,
+                "only one VB-CABLE endpoint is active; the other side's format is unchecked",
+            )
         });
     }
 
@@ -685,7 +800,7 @@ fn build_checks(report: &SelftestReport) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::EndpointState;
+    use crate::device::{EndpointState, FormatSource};
     use crate::format::{check_mix_format, MixFormat, SampleType};
     use crate::period::{DevicePeriod, EnginePeriod, PeriodReport};
 
@@ -711,6 +826,7 @@ mod tests {
             default_roles: Vec::new(),
             vb_cable: crate::device::vb_cable_role(name, dir),
             mix_format: Some(mf),
+            format_source: Some(FormatSource::MixFormat),
             format_check: Some(check_mix_format(&mf)),
             periods: Some(PeriodReport {
                 device: DevicePeriodProbe::Ok(DevicePeriod::from_hns(100_000, 30_000)),
@@ -744,7 +860,8 @@ mod tests {
         headset.default_roles = vec![DefaultRole::Console, DefaultRole::Multimedia];
         SelftestInput {
             os: windows_os(26_100),
-            enumeration_error: None,
+            probe_failure: None,
+            enumeration_errors: Vec::new(),
             endpoints: vec![
                 headset,
                 endpoint(
@@ -869,15 +986,30 @@ mod tests {
         assert_eq!(r.summary.status, SummaryStatus::Fail);
     }
 
+    fn service_not_running(direction: Option<Direction>) -> EnumerationError {
+        EnumerationError {
+            direction,
+            error: OsFailure {
+                code: Some(AUDCLNT_E_SERVICE_NOT_RUNNING),
+                message: "audio service not running".to_owned(),
+            },
+        }
+    }
+
     #[test]
     fn zero_endpoints_is_its_own_exit_path() {
-        for enumeration_error in [
-            None,
-            Some("0x88890010 audio service not running".to_owned()),
+        for enumeration_errors in [
+            Vec::new(),
+            vec![service_not_running(None)],
+            vec![
+                service_not_running(Some(Direction::Render)),
+                service_not_running(Some(Direction::Capture)),
+            ],
         ] {
             let r = SelftestReport::evaluate(SelftestInput {
                 os: windows_os(20_348),
-                enumeration_error: enumeration_error.clone(),
+                probe_failure: None,
+                enumeration_errors: enumeration_errors.clone(),
                 endpoints: Vec::new(),
                 mmcss: MmcssResult::Failed(OsFailure {
                     code: None,
@@ -887,11 +1019,97 @@ mod tests {
             assert_eq!(r.summary.status, SummaryStatus::NoEndpoints);
             assert_eq!(r.summary.exit_code, exit_code::NO_ENDPOINTS);
             assert!(r.summary.message.contains("no audio endpoints"));
-            if let Some(err) = enumeration_error {
-                assert!(r.summary.message.contains(&err));
+            if !enumeration_errors.is_empty() {
+                assert!(r.summary.message.contains("service is not running"));
             }
             assert!(!r.vb_cable.present);
         }
+    }
+
+    #[test]
+    fn unexpected_enumeration_failure_is_an_error_not_no_endpoints() {
+        let r = SelftestReport::evaluate(SelftestInput {
+            os: windows_os(26_100),
+            probe_failure: None,
+            enumeration_errors: vec![EnumerationError {
+                direction: None,
+                error: OsFailure {
+                    code: Some(0x8000_4005),
+                    message: "Unspecified error (0x80004005)".to_owned(),
+                },
+            }],
+            endpoints: Vec::new(),
+            mmcss: mmcss_ok(),
+        });
+        assert_eq!(r.summary.status, SummaryStatus::ProbeError);
+        assert_eq!(r.summary.exit_code, exit_code::ERROR);
+        assert!(
+            r.summary.message.contains("0x80004005"),
+            "{}",
+            r.summary.message
+        );
+    }
+
+    #[test]
+    fn probe_failures_are_errors_and_keep_os_facts() {
+        for (kind, status) in [
+            (ProbeFailureKind::Timeout, SummaryStatus::ProbeTimeout),
+            (ProbeFailureKind::Panicked, SummaryStatus::ProbeError),
+            (ProbeFailureKind::SpawnFailed, SummaryStatus::ProbeError),
+        ] {
+            let r = SelftestReport::evaluate(SelftestInput {
+                os: windows_os(26_100),
+                probe_failure: Some(ProbeFailure {
+                    kind,
+                    message: "probes did not finish within 60 s".to_owned(),
+                }),
+                enumeration_errors: Vec::new(),
+                endpoints: Vec::new(),
+                mmcss: MmcssResult::NotRun {
+                    reason: "probe thread failed".to_owned(),
+                },
+            });
+            assert_eq!(r.summary.status, status, "{kind:?}");
+            assert_eq!(r.summary.exit_code, exit_code::ERROR, "{kind:?}");
+            assert_ne!(r.summary.exit_code, exit_code::NO_ENDPOINTS);
+            assert_eq!(r.os.version.map(|v| v.build), Some(26_100));
+            assert!(r.process_loopback_eligible);
+            assert_eq!(check(&r, "probe").status, CheckStatus::Fail);
+            assert_eq!(check(&r, "os_build").status, CheckStatus::Pass);
+        }
+    }
+
+    #[test]
+    fn capture_enumeration_failure_keeps_render_endpoints() {
+        let mut input = healthy_pc();
+        input.endpoints.retain(|e| e.direction == Direction::Render);
+        input.enumeration_errors.push(EnumerationError {
+            direction: Some(Direction::Capture),
+            error: OsFailure {
+                code: Some(0x8007_000E),
+                message: "out of memory".to_owned(),
+            },
+        });
+        let r = SelftestReport::evaluate(input);
+        assert_eq!(r.summary.status, SummaryStatus::Warn, "{:#?}", r.checks);
+        assert_eq!(check(&r, "default_render_format").status, CheckStatus::Pass);
+        let c = check(&r, "endpoint_enumeration");
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(
+            c.message.contains("capture: out of memory"),
+            "{}",
+            c.message
+        );
+    }
+
+    #[test]
+    fn one_sided_vb_cable_format_does_not_pass() {
+        let mut input = healthy_pc();
+        input
+            .endpoints
+            .retain(|e| e.vb_cable != Some(VbCableRole::Output));
+        let r = SelftestReport::evaluate(input);
+        assert_eq!(check(&r, "vb_cable_format").status, CheckStatus::Warn);
     }
 
     #[test]
@@ -912,7 +1130,8 @@ mod tests {
                 version: None,
                 version_error: None,
             },
-            enumeration_error: None,
+            probe_failure: None,
+            enumeration_errors: Vec::new(),
             endpoints: Vec::new(),
             mmcss: MmcssResult::NotRun {
                 reason: "not Windows".to_owned(),
@@ -958,6 +1177,7 @@ mod tests {
             default_roles: Vec::new(),
             vb_cable: None,
             mix_format: None,
+            format_source: None,
             format_check: None,
             periods: None,
             errors: vec!["activate failed".to_owned()],
